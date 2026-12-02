@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### TAV 2.0.2 and crates.io readiness
+
+TEE-Attestation-Verification moves to the tav-2.0.2 release, which vendors
+EverParse, so the `cborrs` git dependency is gone. The workspace manifests are
+now ready for crates.io; publishing waits on TAV reaching crates.io. (Part of
+#70)
+
+- A leaf certificate with a malformed EKU extension (for example, duplicated)
+  still fails as `malformed`. TAV 2.x rejects duplicate extensions when asked
+  for criticality, which would otherwise have surfaced as `cannot-evaluate`,
+  so the strict EKU parse now runs first.
+
 ### Discover the ledger's build statement
 
 With `--adapter azure-confidential-ledger --binding-mode live-evidence`,

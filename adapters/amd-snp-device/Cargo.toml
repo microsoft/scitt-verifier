@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 # Like the other adapters, this crate appraises bytes someone else gathered and
 # hands back typed findings. It performs no file I/O, opens no sockets and
@@ -18,7 +21,7 @@ authors.workspace = true
 # The strict JSON parser that refuses duplicate keys. A BOM with two serial
 # numbers for one part has two answers, and this crate must read the same one
 # the policy engine reads.
-scitt-policy = { path = "../../crates/scitt-policy", default-features = false }
+scitt-policy = { workspace = true }
 # SEV-SNP report verification against the pinned AMD roots. Not optional: the
 # CLI decides whether this crate is built at all, and a build of this crate
 # that could not verify a report would have nothing to appraise.
