@@ -1,4 +1,4 @@
-use crate::{Appraisal, CheckState, Finding};
+use crate::{Appraisal, CheckState, Finding, Requirements};
 use scitt_receipt::base64::{decode, Alphabet};
 use serde::Deserialize;
 use tav_crypto::CertificateBackend;
@@ -6,6 +6,7 @@ use tav_crypto::CertificateBackend;
 const MAX_JSON: usize = 16 * 1024 * 1024;
 const MAX_KEYS: usize = 64;
 const MAX_CERT: usize = 1024 * 1024;
+const MAX_ENDORSEMENTS: usize = 1024 * 1024;
 const MAX_CHAIN: usize = 8;
 const EVIDENCE_OID: &str = "1.3.6.1.4.1.311.105.1000.1";
 const TYPE_OID: &str = "1.3.6.1.4.1.311.105.1000.2";
@@ -25,11 +26,21 @@ struct Key {
 struct RawEvidence {
     snp_report: String,
     vcek_cert_chain: String,
+    #[serde(default)]
+    endorsements: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawEndorsements {
+    uvm: Vec<String>,
 }
 
 pub(crate) struct Evidence {
     pub report: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
+    pub uvm_endorsement: Result<Vec<u8>, String>,
+    pub subject_cns: Vec<String>,
 }
 
 fn bounded_decode(text: &str, alphabet: Alphabet, limit: usize) -> Result<Vec<u8>, String> {
@@ -71,7 +82,26 @@ fn utf8_string(der: &[u8]) -> Result<&str, String> {
     core::str::from_utf8(&der[offset..]).map_err(|_| "MAA extension is not UTF-8".into())
 }
 
-fn parse_evidence(raw: &[u8]) -> Result<Evidence, String> {
+fn parse_uvm_endorsement(raw: Option<&serde_json::Value>) -> Result<Vec<u8>, String> {
+    let encoded = raw
+        .ok_or_else(|| "MAA evidence is missing Endorsements".to_string())?
+        .as_str()
+        .ok_or_else(|| "MAA Endorsements must be a base64url-encoded JSON string".to_string())?;
+    let json_bytes = bounded_decode(encoded, Alphabet::UrlSafe, MAX_ENDORSEMENTS)
+        .map_err(|e| format!("MAA Endorsements base64url: {e}"))?;
+    let endorsements: RawEndorsements =
+        serde_json::from_slice(&json_bytes).map_err(|e| format!("MAA Endorsements JSON: {e}"))?;
+    if endorsements.uvm.len() != 1 {
+        return Err(format!(
+            "MAA Endorsements.Uvm must contain exactly 1 endorsement, got {}",
+            endorsements.uvm.len()
+        ));
+    }
+    bounded_decode(&endorsements.uvm[0], Alphabet::UrlSafe, MAX_ENDORSEMENTS)
+        .map_err(|e| format!("MAA UVM endorsement base64url: {e}"))
+}
+
+fn parse_evidence(raw: &[u8], subject_cns: Vec<String>) -> Result<Evidence, String> {
     let raw: RawEvidence =
         serde_json::from_str(utf8_string(raw)?).map_err(|e| format!("MAA evidence JSON: {e}"))?;
     let report = bounded_decode(&raw.snp_report, Alphabet::UrlSafe, 1184)?;
@@ -88,7 +118,26 @@ fn parse_evidence(raw: &[u8]) -> Result<Evidence, String> {
     if chain.len() != 3 {
         return Err("AMD chain must contain exactly [vcek, ask, ark]".into());
     }
-    Ok(Evidence { report, chain })
+    let uvm_endorsement = parse_uvm_endorsement(raw.endorsements.as_ref());
+    Ok(Evidence {
+        report,
+        chain,
+        uvm_endorsement,
+        subject_cns,
+    })
+}
+
+fn subject_cns(
+    cert: &<tav_crypto::Crypto as CertificateBackend>::Certificate,
+) -> Result<Vec<String>, String> {
+    let subject_der = <tav_crypto::Crypto as CertificateBackend>::subject_name_der(cert)
+        .map_err(|e| format!("reading certificate subject: {e}"))?;
+    let attrs = scitt_receipt::der::parse_name_attributes(&subject_der);
+    Ok(attrs
+        .into_iter()
+        .filter(|(key, _)| key == "CN")
+        .map(|(_, value)| value)
+        .collect())
 }
 
 fn key_evidence(key: &Key) -> Result<Option<Evidence>, String> {
@@ -114,7 +163,8 @@ fn key_evidence(key: &Key) -> Result<Option<Evidence>, String> {
                 if utf8_string(&kind)? != "acisevsnp" {
                     return Err("unsupported MAA evidence type; expected acisevsnp".into());
                 }
-                evidence = Some(parse_evidence(&raw)?);
+                let cns = subject_cns(&cert)?;
+                evidence = Some(parse_evidence(&raw, cns)?);
             }
             (Some(_), Some(_)) => {
                 return Err("MAA evidence is on a non-leaf x5c certificate".into());
@@ -142,7 +192,7 @@ fn finding(
     });
 }
 
-pub(crate) fn appraise(json: &[u8], digest: &[u8; 32]) -> Appraisal {
+pub(crate) fn appraise(json: &[u8], digest: &[u8; 32], requirements: &Requirements) -> Appraisal {
     let mut appraisal = crate::unevaluated("no evidence-bearing certificate report was appraised");
     let keys = if json.len() > MAX_JSON {
         Err(format!("certificate response exceeds {MAX_JSON} bytes"))
@@ -178,7 +228,7 @@ pub(crate) fn appraise(json: &[u8], digest: &[u8; 32]) -> Appraisal {
                     )),
                     Ok(Some(evidence)) => {
                         reports += 1;
-                        appraise_report(&mut appraisal, &subject, &evidence, digest);
+                        appraise_report(&mut appraisal, &subject, &evidence, digest, requirements);
                     }
                 }
             }
@@ -221,27 +271,127 @@ pub(crate) fn appraise(json: &[u8], digest: &[u8; 32]) -> Appraisal {
     appraisal
 }
 
+fn check_subject_cn(
+    appraisal: &mut Appraisal,
+    subject: &str,
+    evidence: &Evidence,
+    requirements: &Requirements,
+) {
+    if requirements.target_host.trim().is_empty() {
+        finding(
+            appraisal,
+            "maa-certificate-cn",
+            subject,
+            CheckState::CannotEvaluate,
+            "no target host was configured for certificate CN comparison",
+        );
+        return;
+    }
+    let expected = format!("https://{}", requirements.target_host);
+    match evidence.subject_cns.as_slice() {
+        [observed] if observed == &expected => {
+            finding(
+                appraisal,
+                "maa-certificate-cn",
+                subject,
+                CheckState::Pass,
+                "leaf evidence certificate subject CN matches https://<target_host>",
+            );
+            let entry = appraisal
+                .findings
+                .last_mut()
+                .expect("finding just inserted");
+            entry.expected = Some(expected);
+            entry.observed = Some(observed.clone());
+        }
+        [observed] => {
+            finding(
+                appraisal,
+                "maa-certificate-cn",
+                subject,
+                CheckState::Fail,
+                "leaf evidence certificate subject CN does not match https://<target_host>",
+            );
+            let entry = appraisal
+                .findings
+                .last_mut()
+                .expect("finding just inserted");
+            entry.expected = Some(expected);
+            entry.observed = Some(observed.clone());
+        }
+        [] => {
+            finding(
+                appraisal,
+                "maa-certificate-cn",
+                subject,
+                CheckState::Fail,
+                "leaf evidence certificate has no subject CN",
+            );
+            let entry = appraisal
+                .findings
+                .last_mut()
+                .expect("finding just inserted");
+            entry.expected = Some(expected);
+        }
+        many => {
+            finding(
+                appraisal,
+                "maa-certificate-cn",
+                subject,
+                CheckState::Fail,
+                "leaf evidence certificate carries multiple subject CN attributes",
+            );
+            let entry = appraisal
+                .findings
+                .last_mut()
+                .expect("finding just inserted");
+            entry.expected = Some(expected);
+            entry.observed = Some(many.join(", "));
+        }
+    }
+}
+
 fn appraise_report(
     appraisal: &mut Appraisal,
     subject: &str,
     evidence: &Evidence,
     digest: &[u8; 32],
+    requirements: &Requirements,
 ) {
-    match crate::snp::verify(evidence) {
+    check_subject_cn(appraisal, subject, evidence, requirements);
+    match crate::snp::verify(evidence, digest, requirements) {
         Err(error) => incomplete(appraisal, subject, &error),
-        Ok(host_data) => {
+        Ok(verified) => {
             finding(
                 appraisal,
                 "snp-validation",
                 subject,
                 CheckState::Pass,
-                "SNP report signature and AMD collateral authenticated; this is not guest execution or platform policy appraisal",
+                "SNP report signature and AMD collateral authenticated",
+            );
+            finding(
+                appraisal,
+                "uvm-endorsement",
+                subject,
+                verified.uvm_endorsement.state,
+                verified.uvm_endorsement.detail,
+            );
+            finding(
+                appraisal,
+                "platform-policy",
+                subject,
+                verified.platform_policy.state,
+                verified.platform_policy.detail,
             );
             finding(
                 appraisal,
                 "cce-policy-host-data",
                 subject,
-                if host_data == *digest { CheckState::Pass } else { CheckState::Fail },
+                if verified.host_data == *digest {
+                    CheckState::Pass
+                } else {
+                    CheckState::Fail
+                },
                 "compared authenticated HOST_DATA to SHA256 of the exact decoded security-policy-base64 bytes supplied by the caller",
             );
             let comparison = appraisal
@@ -249,7 +399,7 @@ fn appraise_report(
                 .last_mut()
                 .expect("finding just inserted");
             comparison.expected = Some(hex(digest));
-            comparison.observed = Some(hex(&host_data));
+            comparison.observed = Some(hex(&verified.host_data));
             finding(
                 appraisal,
                 "maa-certificate-coverage",
@@ -269,18 +419,21 @@ fn incomplete(appraisal: &mut Appraisal, subject: &str, detail: &str) {
     for check in ["snp-validation", "maa-certificate-coverage"] {
         finding(appraisal, check, subject, CheckState::Fail, detail);
     }
-    finding(
-        appraisal,
-        "cce-policy-host-data",
-        subject,
-        CheckState::CannotEvaluate,
-        "no authenticated report was available for this certificate",
-    );
+    for check in ["uvm-endorsement", "platform-policy", "cce-policy-host-data"] {
+        finding(
+            appraisal,
+            check,
+            subject,
+            CheckState::CannotEvaluate,
+            "no authenticated report was available for this certificate",
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TcbFloor;
 
     const PUBLIC_CERTS: &[u8] = include_bytes!("../../../corpus/fixtures/maa-certs.json");
 
@@ -292,8 +445,22 @@ mod tests {
         ]
     }
 
+    fn public_requirements() -> Requirements {
+        Requirements {
+            target_host: "sharedweu.weu.attest.azure.net".into(),
+            uvm_did_x509: "did:x509:0:sha256:I__iuL25oXEVFdTP_aBLx_eT1RPHbCQ_ECBQfYZpt9s".into(),
+            uvm_feed: "ContainerPlat-AMD-UVM".into(),
+            uvm_eku: "1.3.6.1.4.1.311.76.59.1.2".into(),
+            min_uvm_svn: 104,
+            min_tcb: vec![TcbFloor {
+                generation: "genoa".into(),
+                reported_tcb: 0x541700000000000a,
+            }],
+        }
+    }
+
     fn appraise_public(json: &[u8]) -> Appraisal {
-        appraise(json, &public_policy_digest())
+        appraise(json, &public_policy_digest(), &public_requirements())
     }
 
     fn state(appraisal: &Appraisal, name: &str) -> CheckState {
@@ -306,7 +473,7 @@ mod tests {
     }
 
     fn all_pass(appraisal: &Appraisal) {
-        assert_eq!(appraisal.checks.len(), 3);
+        assert_eq!(appraisal.checks.len(), crate::CHECK_NAMES.len());
         assert!(
             appraisal.checks.iter().all(|c| c.state == CheckState::Pass),
             "{appraisal:#?}"
@@ -315,6 +482,7 @@ mod tests {
 
     #[test]
     fn malformed_duplicate_and_empty_responses_fail_closed() {
+        let reqs = public_requirements();
         for json in [
             b"not JSON".as_slice(),
             br#"{"keys":[]}"#,
@@ -322,7 +490,7 @@ mod tests {
             br#"{"keys":[{"x5c":[]}]}"#,
             br#"{"keys":[{"x5c":["bm90IGEgY2VydA=="]}]}"#,
         ] {
-            let result = appraise(json, &[0; 32]);
+            let result = appraise(json, &[0; 32], &reqs);
             assert_eq!(state(&result, "maa-certificate-coverage"), CheckState::Fail);
             assert_ne!(state(&result, "snp-validation"), CheckState::Pass);
         }
@@ -330,15 +498,22 @@ mod tests {
 
     #[test]
     fn response_key_count_and_certificate_sizes_are_bounded() {
+        let reqs = public_requirements();
         let oversized = vec![b' '; MAX_JSON + 1];
         assert_eq!(
-            state(&appraise(&oversized, &[0; 32]), "maa-certificate-coverage"),
+            state(
+                &appraise(&oversized, &[0; 32], &reqs),
+                "maa-certificate-coverage"
+            ),
             CheckState::Fail
         );
         let keys = vec![serde_json::json!({"x5c": []}); MAX_KEYS + 1];
         let json = serde_json::to_vec(&serde_json::json!({"keys": keys})).unwrap();
         assert_eq!(
-            state(&appraise(&json, &[0; 32]), "maa-certificate-coverage"),
+            state(
+                &appraise(&json, &[0; 32], &reqs),
+                "maa-certificate-coverage"
+            ),
             CheckState::Fail
         );
         assert!(bounded_decode(
@@ -400,7 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn public_snapshot_authenticates_both_reports_and_matches_the_policy_digest() {
+    fn public_snapshot_authenticates_both_reports_and_passes_all_checks() {
         assert_eq!(
             hex(&scitt_receipt::sha256(PUBLIC_CERTS)),
             "a9da33b4b00055eb912654f9685d8168eb873970a9e729a8a2f1d268c718f160"
@@ -477,7 +652,7 @@ mod tests {
         assert!(result
             .notes
             .iter()
-            .any(|n| n.contains("identity are not established")));
+            .any(|n| n.contains("signing-key binding")));
     }
 
     #[test]
@@ -551,14 +726,17 @@ mod tests {
     }
 
     #[test]
-    fn another_policy_digest_fails_but_report_authenticity_still_passes() {
-        let result = appraise(PUBLIC_CERTS, &[0; 32]);
+    fn another_policy_digest_fails_while_snp_uvm_platform_and_cn_still_pass() {
+        let result = appraise(PUBLIC_CERTS, &[0; 32], &public_requirements());
         assert_eq!(
             state(&result, "cce-policy-host-data"),
             CheckState::Fail,
             "{result:#?}"
         );
         assert_eq!(state(&result, "snp-validation"), CheckState::Pass);
+        assert_eq!(state(&result, "uvm-endorsement"), CheckState::Pass);
+        assert_eq!(state(&result, "platform-policy"), CheckState::Pass);
+        assert_eq!(state(&result, "maa-certificate-cn"), CheckState::Pass);
         for comparison in result
             .findings
             .iter()
@@ -566,6 +744,114 @@ mod tests {
         {
             assert_eq!(comparison.expected, Some(hex(&[0; 32])));
             assert_eq!(comparison.observed, Some(hex(&public_policy_digest())));
+        }
+    }
+
+    #[test]
+    fn uvm_root_eku_feed_and_svn_mismatches_fail_uvm_endorsement() {
+        let mut wrong_root = public_requirements();
+        wrong_root.uvm_did_x509 =
+            "did:x509:0:sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+
+        let mut wrong_eku = public_requirements();
+        wrong_eku.uvm_eku = "1.3.6.1.5.5.7.3.1".into();
+
+        let mut wrong_feed = public_requirements();
+        wrong_feed.uvm_feed = "Other-Feed".into();
+
+        let mut high_svn = public_requirements();
+        high_svn.min_uvm_svn = 105;
+
+        for (label, reqs) in [
+            ("wrong_root", wrong_root),
+            ("wrong_eku", wrong_eku),
+            ("wrong_feed", wrong_feed),
+            ("high_svn", high_svn),
+        ] {
+            let result = appraise(PUBLIC_CERTS, &public_policy_digest(), &reqs);
+            assert_eq!(
+                state(&result, "uvm-endorsement"),
+                CheckState::Fail,
+                "{label}: {result:#?}"
+            );
+            assert_eq!(
+                state(&result, "snp-validation"),
+                CheckState::Pass,
+                "{label}"
+            );
+            assert_eq!(
+                state(&result, "platform-policy"),
+                CheckState::Pass,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn tcb_floor_below_reported_fails_and_unnamed_generation_is_cannot_evaluate() {
+        // Key[0] has reported_tcb 0x541700000000000a; Key[3] has 0x581b00000000000a.
+        let mut strict_floor = public_requirements();
+        strict_floor.min_tcb = vec![TcbFloor {
+            generation: "genoa".into(),
+            reported_tcb: 0x581b00000000000a,
+        }];
+        let result = appraise(PUBLIC_CERTS, &public_policy_digest(), &strict_floor);
+        assert_eq!(
+            state(&result, "platform-policy"),
+            CheckState::Fail,
+            "{result:#?}"
+        );
+        let findings: Vec<_> = result
+            .findings
+            .iter()
+            .filter(|f| f.check == "platform-policy")
+            .collect();
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].state, CheckState::Fail);
+        assert_eq!(findings[1].state, CheckState::Pass);
+
+        // Milan-only floor does not name Genoa: must be CannotEvaluate, never Pass.
+        let mut milan_only = public_requirements();
+        milan_only.min_tcb = vec![TcbFloor {
+            generation: "milan".into(),
+            reported_tcb: 0x1,
+        }];
+        let result = appraise(PUBLIC_CERTS, &public_policy_digest(), &milan_only);
+        assert_eq!(
+            state(&result, "platform-policy"),
+            CheckState::CannotEvaluate,
+            "{result:#?}"
+        );
+        assert_eq!(state(&result, "snp-validation"), CheckState::Pass);
+        assert_eq!(state(&result, "uvm-endorsement"), CheckState::Pass);
+    }
+
+    #[test]
+    fn wrong_target_host_fails_certificate_cn_check() {
+        let mut wrong_host = public_requirements();
+        wrong_host.target_host = "other.weu.attest.azure.net".into();
+        let result = appraise(PUBLIC_CERTS, &public_policy_digest(), &wrong_host);
+        assert_eq!(
+            state(&result, "maa-certificate-cn"),
+            CheckState::Fail,
+            "{result:#?}"
+        );
+        assert_eq!(state(&result, "snp-validation"), CheckState::Pass);
+        assert_eq!(state(&result, "uvm-endorsement"), CheckState::Pass);
+        assert_eq!(state(&result, "platform-policy"), CheckState::Pass);
+        for entry in result
+            .findings
+            .iter()
+            .filter(|f| f.check == "maa-certificate-cn")
+        {
+            assert_eq!(
+                entry.expected.as_deref(),
+                Some("https://other.weu.attest.azure.net")
+            );
+            assert_eq!(
+                entry.observed.as_deref(),
+                Some("https://sharedweu.weu.attest.azure.net")
+            );
         }
     }
 
@@ -584,9 +870,10 @@ mod tests {
     }
 
     #[test]
-    fn endorsements_are_not_required_or_interpreted() {
+    fn missing_or_malformed_endorsements_fail_uvm_endorsement() {
         let json: serde_json::Value = serde_json::from_slice(PUBLIC_CERTS).unwrap();
         let raw = raw_evidence(&certificate_der(&json, 0));
+        let reqs = public_requirements();
         for endorsements in [
             None,
             Some(serde_json::json!("not base64")),
@@ -599,12 +886,13 @@ mod tests {
             if let Some(value) = endorsements {
                 minimal["Endorsements"] = value;
             }
-            let evidence =
-                parse_evidence(&der_utf8(&serde_json::to_vec(&minimal).unwrap())).unwrap();
-            assert_eq!(
-                crate::snp::verify(&evidence).unwrap(),
-                public_policy_digest()
-            );
+            let evidence = parse_evidence(
+                &der_utf8(&serde_json::to_vec(&minimal).unwrap()),
+                vec!["https://sharedweu.weu.attest.azure.net".into()],
+            )
+            .unwrap();
+            let verified = crate::snp::verify(&evidence, &public_policy_digest(), &reqs).unwrap();
+            assert_eq!(verified.uvm_endorsement.state, CheckState::Fail);
         }
     }
 
@@ -619,7 +907,9 @@ mod tests {
             serde_json::json!({"SnpReport": raw.snp_report, "VcekCertChain": "?"}),
             serde_json::json!({"SnpReport": raw.snp_report, "VcekCertChain": standard_encode(b"not a PEM chain")}),
         ] {
-            assert!(parse_evidence(&der_utf8(&serde_json::to_vec(&invalid).unwrap())).is_err());
+            assert!(
+                parse_evidence(&der_utf8(&serde_json::to_vec(&invalid).unwrap()), vec![]).is_err()
+            );
         }
     }
 }

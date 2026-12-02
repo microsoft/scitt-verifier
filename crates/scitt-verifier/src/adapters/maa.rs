@@ -6,12 +6,24 @@ use crate::progress::{Event, Sink, Stage, State};
 use scitt_policy::adapters::maa::MaaPolicy;
 use scitt_receipt::Sign1;
 
-pub const SCOPE: &str = "AMD-authenticated SNP reports in supplied MAA certificate evidence contain HOST_DATA matching SHA-256 of the accepted statement execution policy; this does not authenticate service/signing-key/serving-node identity, guest enforcement or freshness";
+pub const SCOPE: &str = "AMD-authenticated SNP reports in supplied MAA certificate evidence carry a verified UVM endorsement, satisfy configured per-generation minimum TCB and debug-disabled requirements, bind HOST_DATA to SHA-256 of the accepted statement execution policy, and appear on leaf certificates whose subject CN matches https://<target_host>; this does not authenticate MAA signing-key binding (REPORT_DATA), certificate validity time or freshness";
 
 #[cfg(any(feature = "adapter-azure-attestation", test))]
 fn target_host<'a>(policy: &'a MaaPolicy, endpoint: Option<&'a str>) -> Result<&'a str, String> {
     match endpoint {
-        Some(endpoint) => scitt_network::maa::endpoint_host(endpoint).map_err(|e| e.to_string()),
+        Some(endpoint) => {
+            let endpoint_host =
+                scitt_network::maa::endpoint_host(endpoint).map_err(|e| e.to_string())?;
+            if let Some(policy_target) = &policy.target {
+                if policy_target.host != endpoint_host {
+                    return Err(format!(
+                        "--maa-endpoint host {endpoint_host:?} does not match policy target.host {:?}",
+                        policy_target.host
+                    ));
+                }
+            }
+            Ok(endpoint_host)
+        }
         None => policy
             .target
             .as_ref()
@@ -27,19 +39,38 @@ fn target_host<'a>(policy: &'a MaaPolicy, endpoint: Option<&'a str>) -> Result<&
 mod target_tests {
     use super::*;
 
+    fn sample_policy(target_host: Option<&str>) -> MaaPolicy {
+        let mut value = serde_json::json!({
+            "trust": {
+                "uvmIssuer": "did:x509:0:sha256:I__iuL25oXEVFdTP_aBLx_eT1RPHbCQ_ECBQfYZpt9s",
+                "uvmEku": "1.3.6.1.4.1.311.76.59.1.2"
+            },
+            "binding": {
+                "path": ["security-policy-base64"],
+                "encoding": "base64",
+                "uvmFeed": "ContainerPlat-AMD-UVM",
+                "minUvmSvn": 104,
+                "minimumTcb": [
+                    {"generation": "genoa", "reportedTcb": "0x541700000000000a"}
+                ]
+            }
+        });
+        if let Some(host) = target_host {
+            value["target"] = serde_json::json!({"host": host});
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
     #[test]
-    fn explicit_endpoint_overrides_policy_and_is_used_as_saved_target() {
-        let mut policy: MaaPolicy = serde_json::from_value(serde_json::json!({
-            "target": {"host": "policy.attest.azure.net"},
-            "binding": {"path": ["security-policy-base64"], "encoding": "base64"}
-        }))
-        .unwrap();
+    fn live_endpoint_must_agree_with_policy_target_when_both_are_present() {
+        let policy = sample_policy(Some("policy.attest.azure.net"));
         assert_eq!(
             target_host(&policy, None).unwrap(),
             "policy.attest.azure.net"
         );
-        let host = target_host(&policy, Some("https://cli.attest.azure.net/")).unwrap();
-        assert_eq!(host, "cli.attest.azure.net");
+        // Matching endpoint succeeds.
+        let host = target_host(&policy, Some("https://policy.attest.azure.net/")).unwrap();
+        assert_eq!(host, "policy.attest.azure.net");
         let evidence = bundle::Bundle {
             schema_version: 1,
             target_host: host.into(),
@@ -47,14 +78,20 @@ mod target_tests {
             certs: serde_json::json!({"keys": []}),
         };
         evidence.validate(host).unwrap();
-        assert!(evidence.validate("policy.attest.azure.net").is_err());
-        policy.target = None;
+        assert!(evidence.validate("other.attest.azure.net").is_err());
+
+        // Disagreeing endpoint is rejected.
+        let err = target_host(&policy, Some("https://cli.attest.azure.net/")).unwrap_err();
+        assert!(err.contains("does not match policy target.host"), "{err}");
+
+        // Policy without target accepts --maa-endpoint in live mode, refuses saved mode.
+        let no_target = sample_policy(None);
         assert_eq!(
-            target_host(&policy, Some("https://cli.attest.azure.net")).unwrap(),
+            target_host(&no_target, Some("https://cli.attest.azure.net")).unwrap(),
             "cli.attest.azure.net"
         );
-        assert!(target_host(&policy, None).is_err());
-        assert!(target_host(&policy, Some("http://cli.attest.azure.net")).is_err());
+        assert!(target_host(&no_target, None).is_err());
+        assert!(target_host(&no_target, Some("http://cli.attest.azure.net")).is_err());
     }
 }
 
@@ -67,7 +104,10 @@ fn check_names() -> &'static [(&'static str, &'static str)] {
 fn check_names() -> &'static [(&'static str, &'static str)] {
     &[
         ("snp-validation", "SNP report authentication"),
+        ("uvm-endorsement", "UVM endorsement"),
+        ("platform-policy", "SNP platform acceptance policy"),
         ("cce-policy-host-data", "CCE policy HOST_DATA"),
+        ("maa-certificate-cn", "MAA certificate subject CN"),
         (
             "maa-certificate-coverage",
             "MAA evidence certificate coverage",
@@ -95,7 +135,7 @@ pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
         scope: SCOPE.into(),
         notes: vec![
             reason,
-            "Requested comparison only: AMD-authenticated SNP HOST_DATA against the accepted statement execution policy; service identity, guest enforcement and freshness are not established.".into(),
+            "Requested appraisal: SNP report authentication, UVM endorsement, per-generation minimum TCB and debug-disabled platform policy, leaf certificate CN, and HOST_DATA against the accepted statement execution policy; MAA signing-key binding, certificate validity time and freshness are not established.".into(),
         ],
     }
 }
@@ -142,7 +182,7 @@ pub fn appraise_evidence(
         Ok(host) => host,
         Err(reason) => return not_attempted(reason),
     };
-    let extracted: Result<_, String> = (|| {
+    let extracted: Result<([u8; 32], maa::Requirements), String> = (|| {
         policy.validate()?;
         let alphabet = match policy.binding.encoding {
             scitt_policy::adapters::maa::Encoding::Base64 => {
@@ -162,9 +202,28 @@ pub fn appraise_evidence(
         {
             return Err("the decoded CCE policy exceeds binding.maxDecodedBytes".into());
         }
-        Ok(scitt_receipt::sha256(&bytes))
+        let min_tcb = policy
+            .binding
+            .minimum_tcb
+            .iter()
+            .map(|entry| {
+                Ok(maa::TcbFloor {
+                    generation: entry.generation.clone(),
+                    reported_tcb: entry.value()?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let requirements = maa::Requirements {
+            target_host: host.into(),
+            uvm_did_x509: policy.trust.uvm_issuer.clone(),
+            uvm_feed: policy.binding.uvm_feed.clone(),
+            uvm_eku: policy.trust.uvm_eku.clone(),
+            min_uvm_svn: policy.binding.min_uvm_svn,
+            min_tcb,
+        };
+        Ok((scitt_receipt::sha256(&bytes), requirements))
     })();
-    let digest = match extracted {
+    let (digest, requirements) = match extracted {
         Ok(value) => value,
         Err(reason) => return not_attempted(reason),
     };
@@ -219,14 +278,14 @@ pub fn appraise_evidence(
         Ok(certs) => certs,
         Err(e) => return not_attempted(format!("certificate evidence could not be read: {e}")),
     };
-    let appraisal = maa::appraise(&certs, &digest);
+    let appraisal = maa::appraise(&certs, &digest, &requirements);
     let mut notes = appraisal.notes;
     notes.push(format!(
-        "MAA certificate evidence target: {host}; {}. The target is acquisition metadata, not authenticated report identity.",
-        if endpoint.is_some() {
-            "--maa-endpoint takes precedence over the policy target"
-        } else {
-            "selected from policy target.host"
+        "MAA certificate evidence target: {host}; {}.",
+        match (endpoint.is_some(), policy.target.is_some()) {
+            (true, true) => "matched --maa-endpoint and policy target.host",
+            (true, false) => "selected from --maa-endpoint (policy target omitted)",
+            (false, _) => "selected from policy target.host",
         }
     ));
     notes.push(match &bundle.service_version {
@@ -558,14 +617,17 @@ mod tests {
     }
 
     #[test]
-    fn exactly_the_three_scoped_comparison_checks_are_required() {
+    fn exactly_the_six_appraisal_checks_are_required() {
         let mut result = not_attempted("not available");
         assert!(!result.scoped_pass());
         assert_eq!(
             result.required_checks,
             [
                 "snp-validation",
+                "uvm-endorsement",
+                "platform-policy",
                 "cce-policy-host-data",
+                "maa-certificate-cn",
                 "maa-certificate-coverage"
             ]
         );

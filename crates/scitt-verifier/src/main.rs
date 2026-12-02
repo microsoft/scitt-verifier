@@ -2434,18 +2434,6 @@ fn gaps(
             "version metadata does not establish which build served the evidence",
         ));
         gaps.push(Gap::new(
-            "MaaGuestEnforcementNotEstablished",
-            Category::Binding,
-            "UVM endorsements and guest enforcement of the execution policy are not checked.",
-            "an authenticated HOST_DATA commitment does not prove a guest enforces that policy",
-        ));
-        gaps.push(Gap::new(
-            "MaaPlatformPolicyNotAppraised",
-            Category::Binding,
-            "Relying-party platform policy, minimum TCB and UVM SVN requirements are not appraised.",
-            "AMD report authentication is not an appraisal of the platform against relying-party requirements",
-        ));
-        gaps.push(Gap::new(
             "MaaCertificateScopeLimited",
             Category::Binding,
             "Certificates without MAA evidence extensions are outside the attested policy report comparison.",
