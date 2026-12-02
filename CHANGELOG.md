@@ -25,7 +25,15 @@ repeats those limits or the saved-metadata caveat, the "Requested comparison
 only" note is gone, and limits are no longer duplicated as
 `ResourceAppraisalNote` diagnostics. `MaaSigningKeyBindingNotEstablished` now
 also states that the certificate response is unsigned, so reports can be
-copied between certificates. (#73)
+copied between certificates.
+
+`--verbose` prints each item once. The separate "Assessment summary" stage and
+the "Details" report that repeated the transcript are gone; the transcript now
+ends in one `Verdict` block in a fixed order (headline, scope or primary
+diagnostic and `Next`, policy and trust material, Merkle roots, diagnostics
+with failures first, gaps with impact and remedy, limitations, service
+configuration). MAA findings appear in the transcript per certificate with
+their expected and observed values. (#73)
 
 ### TAV 2.0.2 and crates.io readiness
 

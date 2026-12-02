@@ -109,7 +109,7 @@ fn has_failure_item(output: &str, name: &str) -> bool {
 }
 
 fn transcript(output: &str) -> &str {
-    output.split("\nDetails\n").next().unwrap_or(output)
+    output.split("\nVerdict\n").next().unwrap_or(output)
 }
 
 fn has_progress_finding(output: &str, state: &str, check: &str) -> bool {
@@ -180,15 +180,26 @@ fn verbose_text_retains_the_completed_evidence_report() {
     let r = verify(&["--verbose"]);
     assert_eq!(r.code, 0, "stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
     assert!(
-        has_line(&r.stdout, "Details"),
-        "verbose output must include the completed evidence report: {}",
+        has_line(&r.stdout, "Verdict") && has_pass_verdict(&r.stdout),
+        "verbose output must end in one verdict block: {}",
         r.stdout
     );
     assert!(
-        r.stdout.contains("[pass] issuer"),
+        has_progress_finding(&r.stdout, "PASS", "issuer"),
         "verbose output must retain per-assertion evidence: {}",
         r.stdout
     );
+    assert!(
+        r.stdout.contains("merkle root "),
+        "the computed Merkle root must stay available: {}",
+        r.stdout
+    );
+    // Each item is printed once: a second copy is one a reader has to
+    // reconcile with the first.
+    assert_eq!(r.stdout.matches("\nVerdict\n").count(), 1, "{}", r.stdout);
+    for code in ["ArtifactBindingNotRequested", "RevocationNotChecked"] {
+        assert_eq!(r.stdout.matches(code).count(), 1, "{code}: {}", r.stdout);
+    }
     assert!(
         r.stdout.contains("signing certificate subject:")
             && r.stdout.contains("statement issuer:")

@@ -197,7 +197,6 @@ fn run_verify(args: &VerifyArgs, out: &mut impl std::io::Write, color: bool) -> 
         Format::Text if args.verbose => {
             let mut progress = progress::Text::new(out, color);
             let assessment = evaluate(args, now, &mut progress);
-            emit_assessment_summary(&assessment, &mut progress);
             if let Err(e) = progress.finish() {
                 progress_failure = Some(e.to_string());
             }
@@ -1575,7 +1574,7 @@ fn emit(
         Format::Json => writeln!(out, "{:#}", record::build(args, &assessment, now)),
         Format::Text => {
             if args.verbose {
-                report::verify(out, &assessment, true, color)
+                report::verify(out, &assessment, color)
             } else {
                 report::summary(out, &assessment, color)
             }
@@ -1781,60 +1780,6 @@ fn emit_receipt_progress(facts: &StatementFacts, progress: &mut dyn progress::Si
     }
 }
 
-fn emit_assessment_summary(assessment: &Assessment, progress: &mut dyn progress::Sink) {
-    progress.emit(progress::Event::finding(
-        progress::Stage::Summary,
-        "trust-material",
-        None,
-        progress::State::Done,
-        assessment.trust.describe(),
-    ));
-    for limitation in &assessment.trust.limitations {
-        progress.emit(progress::Event::finding(
-            progress::Stage::Summary,
-            "trust-limitation",
-            None,
-            progress::State::Notice,
-            *limitation,
-        ));
-    }
-    for diagnostic in &assessment.diagnostics {
-        if diagnostic.severity == Severity::Warning
-            && assessment
-                .not_checked
-                .iter()
-                .any(|gap| gap.code == diagnostic.code)
-        {
-            continue;
-        }
-        // Severity survives into the transcript. A diagnostic that set the
-        // verdict must not read like the trust limitations printed beside it:
-        // a reader scanning for what stopped the run would find nothing, and
-        // the one failure mode this tool exists to avoid is a check that
-        // failed being mistaken for a note.
-        let state = match diagnostic.severity {
-            Severity::Error => progress::State::Fail,
-            Severity::Warning => progress::State::Notice,
-        };
-        progress.emit(progress::Event::finding(
-            progress::Stage::Summary,
-            diagnostic.code,
-            Some(diagnostic.category.as_str().into()),
-            state,
-            with_suffix(&diagnostic.message, "action", diagnostic.action),
-        ));
-    }
-    for gap in &assessment.not_checked {
-        progress.emit(progress::Event::finding(
-            progress::Stage::Summary,
-            gap.code,
-            Some(gap.category.as_str().into()),
-            progress::State::NotChecked,
-            with_suffix(&gap.message, "impact", gap.impact),
-        ));
-    }
-}
-
 /// Say a shared reason once, and refer to it afterwards.
 ///
 /// One cause commonly blocks every adapter check, and repeating the same
@@ -1859,13 +1804,6 @@ fn collapsed_details(checks: &[AdapterCheck]) -> Vec<String> {
             }
         })
         .collect()
-}
-
-fn with_suffix(message: &str, label: &str, value: &str) -> String {
-    format!(
-        "{}; {label}: {value}",
-        message.trim_end_matches(['.', ';', ' '])
-    )
 }
 
 fn check_word(value: Option<bool>) -> &'static str {

@@ -11,9 +11,9 @@ for every addition would make the version say nothing about compatibility.
 `verify` produces exactly one verdict.
 
 Text output defaults to a short summary built only from the completed
-assessment. `--verbose` (or `-v`) instead prints the full stage transcript and
-the completed evidence report, including successful measurements, certificate
-subjects, full node identities, and matching digests. No new flag is needed:
+assessment. `--verbose` (or `-v`) instead prints the full stage transcript,
+including successful measurements, certificate subjects, full node identities,
+and matching digests, followed by one verdict block. No new flag is needed:
 
 ```console
 scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy policy.json
@@ -122,8 +122,19 @@ binding, relying-party policy, and optional resource evidence collection and
 appraisal. Saved evidence is labelled as loading a bundle, never as an
 authenticated live connection. Missing prerequisites leave later stages
 visibly `NOT RUN`. Detailed receipt, acquisition-ledger, and adapter-node
-findings are grouped under their subject, and the completed assessment is
-labelled `Verdict`.
+findings are grouped under their subject, with expected and observed values
+where the adapter compared them.
+
+The transcript ends in one block labelled `Verdict`, which prints each item
+once and always in this order: the headline; on a resource pass, its scope; on
+a non-pass, the primary diagnostic and its action as `Next`; the policy
+document and trust material; each receipt's computed Merkle root; then
+`Diagnostics` (failures first, then notices, each action printed once),
+`Not checked` (each gap with its impact and any `->` remedy), `Limitations`,
+and finally any service configuration. Measurements already shown in the
+transcript are not repeated there. A failure that is also recorded as a gap,
+such as a policy rule that could not be evaluated, is printed once, as the
+failure, with the gap's impact.
 
 MAA findings distinguish signed SNP evidence from collector metadata.
 Its required `snp-validation`, `cce-policy-host-data`, and

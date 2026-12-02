@@ -313,7 +313,7 @@ mod tests {
                 scitt_receipt::sha256_hex(&der)
             );
             let mut text = Vec::new();
-            crate::report::verify(&mut text, &assessment, true, false).unwrap();
+            crate::report::verify(&mut text, &assessment, false).unwrap();
             let text = String::from_utf8(text).unwrap();
             assert_eq!(
                 text.contains("No independent publisher authorization"),

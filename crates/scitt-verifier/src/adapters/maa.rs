@@ -309,6 +309,31 @@ pub fn appraise_evidence(
             "live /certs from"
         }
     );
+    let findings: Vec<_> = appraisal
+        .findings
+        .into_iter()
+        .map(|finding| crate::outcome::AdapterFinding {
+            check: finding.check.into(),
+            subject: finding.subject,
+            state: map_state(finding.state),
+            detail: finding.detail,
+            expected: finding.expected,
+            observed: finding.observed,
+        })
+        .collect();
+    // Per certificate, with the compared values, so the verbose transcript
+    // holds everything the summary's table does.
+    for finding in &findings {
+        progress.emit(Event::finding_with_values(
+            Stage::Adapter,
+            finding.check.clone(),
+            Some(finding.subject.clone()),
+            crate::progress_state(finding.state),
+            finding.detail.clone(),
+            finding.expected.clone(),
+            finding.observed.clone(),
+        ));
+    }
     AdapterAssessment {
         checks: appraisal
             .checks
@@ -320,18 +345,7 @@ pub fn appraise_evidence(
                 detail: check.detail,
             })
             .collect(),
-        findings: appraisal
-            .findings
-            .into_iter()
-            .map(|finding| crate::outcome::AdapterFinding {
-                check: finding.check.into(),
-                subject: finding.subject,
-                state: map_state(finding.state),
-                detail: finding.detail,
-                expected: finding.expected,
-                observed: finding.observed,
-            })
-            .collect(),
+        findings,
         required_checks: check_names()
             .iter()
             .map(|(name, _)| (*name).into())

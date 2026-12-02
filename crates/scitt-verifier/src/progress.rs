@@ -18,7 +18,6 @@ pub enum Stage {
     Policy,
     Evidence,
     Adapter,
-    Summary,
 }
 
 impl Stage {
@@ -31,7 +30,6 @@ impl Stage {
             Self::Policy => "Evaluate relying-party policy",
             Self::Evidence => "Collect resource evidence",
             Self::Adapter => "Appraise resource evidence",
-            Self::Summary => "Assessment summary",
         }
     }
 }
@@ -266,7 +264,12 @@ impl<W: Write> Sink for Text<'_, W> {
             let grouped = if let Some((kind, subject)) = group {
                 let group_key = (event.stage, subject.to_string());
                 if self.last_group.as_ref() != Some(&group_key) {
-                    writeln!(self.out, "  {kind} {}", safe_text(subject, SUBJECT_LIMIT))?;
+                    let subject = safe_text(subject, SUBJECT_LIMIT);
+                    if kind.is_empty() {
+                        writeln!(self.out, "  {subject}")?;
+                    } else {
+                        writeln!(self.out, "  {kind} {subject}")?;
+                    }
                     self.last_group = Some(group_key);
                 }
                 true
@@ -316,6 +319,9 @@ impl<W: Write> Sink for Text<'_, W> {
 fn group_label(event: &Event) -> Option<(&'static str, &str)> {
     let subject = event.subject.as_deref()?;
     match event.stage {
+        // An MAA subject already names its kind; any other adapter subject is
+        // a ledger node.
+        Stage::Adapter if subject.starts_with("certificate[") => Some(("", subject)),
         Stage::Adapter => Some(("Node", subject)),
         Stage::ReceiptKeys => Some(("Ledger", subject)),
         Stage::Statement

@@ -5,8 +5,8 @@
 //! The transcript says what ran as it happened; this renderer states the final
 //! decision. The completed evidence report remains available with `--verbose`.
 
-use scitt_policy::{Outcome, PolicyDecision};
-use scitt_receipt::{CborValue, KeyLookup, Sign1, StatementFacts};
+use scitt_policy::Outcome;
+use scitt_receipt::{CborValue, Sign1};
 use std::io::{self, Write};
 
 use crate::outcome::{Assessment, CheckState, Severity, Verdict};
@@ -66,16 +66,6 @@ fn safe_config(value: &str) -> String {
         }
     }
     out
-}
-
-pub fn verify(out: &mut impl Write, a: &Assessment, verbose: bool, color: bool) -> io::Result<()> {
-    writeln!(out)?;
-    headline(out, a, color)?;
-    if verbose {
-        writeln!(out)?;
-        detail(out, a)?;
-    }
-    Ok(())
 }
 
 /// Width of the label column in the summary.
@@ -740,166 +730,143 @@ fn json_lines(
     }
 }
 
-/// Everything a reader needs in order to act, before any evidence.
-fn headline(out: &mut impl Write, a: &Assessment, color: bool) -> io::Result<()> {
+/// The verdict block that ends a verbose run.
+///
+/// The transcript above it has already shown every measurement as it was
+/// taken, so this block holds only what the transcript cannot: the verdict,
+/// what to do next, and conclusions drawn from the whole run. Each item is
+/// printed once and always in the same order, so two runs can be compared by
+/// eye and a reader never has to decide which of two copies is the real one.
+pub fn verify(out: &mut impl Write, a: &Assessment, color: bool) -> io::Result<()> {
+    writeln!(out)?;
     writeln!(out, "Verdict")?;
     writeln!(out, "-------")?;
     writeln!(out, "{}", headline_line(a, color))?;
-    writeln!(out)?;
 
+    // A resource pass is always bounded, and the bound is not a footnote: it is
+    // the sentence most likely to be dropped when the result is quoted.
+    let scope = (a.verdict == Verdict::ResourceTransparent)
+        .then(|| {
+            a.diagnostics
+                .iter()
+                .find(|d| d.code == "ResourceAppraisalScoped")
+        })
+        .flatten();
+    if let Some(scope) = scope {
+        verbose_field(out, "Scope", &safe(&scope.message))?;
+    }
     if let Some(d) = &a.primary {
-        writeln!(
+        verbose_field(
             out,
-            "Primary diagnostic:  {} ({})",
-            safe(d.code),
-            d.category.as_str()
+            "Primary",
+            &format!("{} [{}]", safe(d.code), d.category.as_str()),
         )?;
-        writeln!(out, "  {}", safe(&d.message))?;
-        writeln!(out)?;
+        verbose_field(out, "", &safe(&d.message))?;
+        verbose_field(out, "Next", &safe(d.action))?;
     }
-
     if let Some(decision) = &a.decision {
-        writeln!(
+        verbose_field(
             out,
-            "Policy document:     {} v{}",
-            safe(&decision.policy_id),
-            safe(&decision.policy_version)
+            "Policy",
+            &format!(
+                "{} v{}",
+                safe(&decision.policy_id),
+                safe(&decision.policy_version)
+            ),
         )?;
     }
-    writeln!(out, "Trust material:      {}", a.trust.describe())?;
-
-    // Named "decision" rather than "policy" so it cannot be misread as a
-    // second mention of the policy document above it.
-    writeln!(
-        out,
-        "Statement signature: {}",
-        a.checks.statement_signature.label()
-    )?;
-    writeln!(
-        out,
-        "Receipt inclusion:   {}",
-        a.checks.receipt_inclusion.label()
-    )?;
-    writeln!(
-        out,
-        "Artifact binding:    {}",
-        a.checks.artifact_binding.label()
-    )?;
-    writeln!(out, "Policy decision:     {}", a.checks.policy.label())?;
-
-    // Adapter checks follow the fixed four, so the core result reads the same
-    // whether or not an adapter ran. Labels are padded to the same column as
-    // the lines above, and the detail sits underneath rather than inline,
-    // because an adapter's reason is usually a sentence and not a word.
-    for check in &a.checks.adapter {
-        // Padded to the same column as the four above, but with the space
-        // written explicitly rather than left to the padding. Adapter labels
-        // are longer than the core ones and several overflow the column; with
-        // padding alone the label and its state ran together into one word.
-        let head = format!("{}:", safe(&check.label));
-        writeln!(out, "{head:<20} {}", check.state.label())?;
-        if !check.detail.is_empty() {
-            writeln!(out, "  {}", safe(&check.detail))?;
+    verbose_field(out, "Trust", a.trust.describe())?;
+    match &a.facts {
+        // The root is computed from the inclusion proof; the transcript reports
+        // whether it verified but not its value.
+        Some(facts) => {
+            for r in &facts.receipts {
+                if let Some(root) = &r.root {
+                    verbose_field(
+                        out,
+                        &format!("Receipt {}", r.index + 1),
+                        &format!("merkle root {}", safe(root)),
+                    )?;
+                }
+            }
         }
-    }
-
-    // The distinction the verdict exists to make. A pass that never looked at
-    // an artifact is a pass about a file, not about a deployment.
-    if a.verdict == Verdict::StatementTransparent {
-        writeln!(out)?;
-        writeln!(
+        None => verbose_field(
             out,
-            "NOTICE: artifact binding was not requested. This run says the statement is"
-        )?;
-        writeln!(
-            out,
-            "        transparent; it does not say which artifact it describes."
-        )?;
+            "Statement",
+            "the run stopped before any statement facts were established",
+        )?,
     }
 
-    // A resource pass is always bounded, and the bound is not a footnote: it
-    // names the nodes the claim covers and says the evidence was recorded
-    // rather than observed. Printed in the headline, beside the verdict,
-    // because this is the sentence most likely to be dropped when the result
-    // is quoted to someone else.
-    if a.verdict == Verdict::ResourceTransparent {
-        if let Some(scope) = a
-            .diagnostics
-            .iter()
-            .find(|d| d.code == "ResourceAppraisalScoped")
-        {
-            writeln!(out)?;
-            writeln!(out, "NOTICE: this pass is scoped.")?;
-            writeln!(out, "        {}", safe(&scope.message))?;
-        }
-    }
-
-    if let Some(d) = &a.primary {
-        writeln!(out)?;
-        writeln!(out, "Action: {}", safe(d.action))?;
-    }
-
-    // Spelled out because this is the case people misread. A non-zero exit that
-    // does not mean "compromised" still means "do not proceed".
-    if a.verdict == Verdict::CannotEvaluate {
-        writeln!(out)?;
-        writeln!(
-            out,
-            "This is not a pass. The tool could not answer the question;"
-        )?;
-        writeln!(
-            out,
-            "the usual causes are stale trust material or an unsupported feature."
-        )?;
-    }
-    Ok(())
-}
-
-fn detail(out: &mut impl Write, a: &Assessment) -> io::Result<()> {
-    writeln!(out, "Details")?;
-
-    if let Some(facts) = &a.facts {
-        statement_detail(out, facts)?;
-        receipts_detail(out, facts)?;
-    } else {
-        writeln!(out)?;
-        writeln!(
-            out,
-            "  The run stopped before any statement facts were established."
-        )?;
-    }
-
-    writeln!(out)?;
-    writeln!(out, "  Artifact binding")?;
-    writeln!(out, "    {}", safe(&a.binding.detail))?;
-
-    if let Some(decision) = &a.decision {
-        policy_detail(out, decision)?;
-    }
-
-    // Everything the primary diagnostic did not already say. Gating on
-    // `len() > 1` hid a lone diagnostic whenever it was not the primary one,
-    // which is precisely when a reader most needs to see it.
+    // Everything the lines above did not already say. Severity is kept: a
+    // diagnostic that set the verdict must not read like a notice beside it.
+    // An action is printed once; most diagnostics of one kind share it.
     let primary = a.primary.as_ref();
-    let rest: Vec<_> = a
+    let mut actions: Vec<&str> = primary.map(|p| p.action).into_iter().collect();
+    let mut rest: Vec<_> = a
         .diagnostics
         .iter()
         .filter(|d| !primary.is_some_and(|p| p.code == d.code && p.message == d.message))
+        .filter(|d| !scope.is_some_and(|s| std::ptr::eq(*d, s)))
+        .filter(|d| {
+            d.severity == Severity::Error || !a.not_checked.iter().any(|gap| gap.code == d.code)
+        })
         .collect();
+    // Failures first: they are why the verdict is what it is.
+    rest.sort_by_key(|d| d.severity != Severity::Error);
+    // A failure that is also recorded as a gap (a policy rule that could not be
+    // evaluated) is printed once, as the failure, with the gap's impact.
+    let restated = |g: &crate::outcome::Gap| {
+        rest.iter().any(|d| {
+            d.severity == Severity::Error && d.code == g.code && same_text(&d.message, &g.message)
+        })
+    };
     if !rest.is_empty() {
         writeln!(out)?;
         writeln!(out, "  Diagnostics")?;
-        for d in rest {
-            writeln!(out, "    [{}] {}", safe(d.code), safe(&d.message))?;
+        for d in &rest {
+            let state = match d.severity {
+                Severity::Error => "FAIL  ",
+                Severity::Warning => "NOTICE",
+            };
+            writeln!(
+                out,
+                "    {state} {} [{}] {}",
+                safe(d.code),
+                d.category.as_str(),
+                safe(&d.message)
+            )?;
+            if !d.action.is_empty() && !actions.contains(&d.action) {
+                actions.push(d.action);
+                writeln!(out, "           action: {}", safe(d.action))?;
+            }
+            if d.severity == Severity::Error {
+                if let Some(g) = a
+                    .not_checked
+                    .iter()
+                    .find(|g| g.code == d.code && same_text(&d.message, &g.message))
+                {
+                    writeln!(out, "           impact: {}", safe(g.impact))?;
+                }
+            }
         }
     }
 
-    if !a.not_checked.is_empty() {
+    let gaps: Vec<_> = a.not_checked.iter().filter(|g| !restated(g)).collect();
+    if !gaps.is_empty() {
         writeln!(out)?;
         writeln!(out, "  Not checked")?;
-        for g in &a.not_checked {
-            writeln!(out, "    [{}] {}", safe(g.code), safe(&g.message))?;
+        for g in gaps {
+            writeln!(
+                out,
+                "    {} [{}] {}",
+                safe(g.code),
+                g.category.as_str(),
+                safe(&g.message)
+            )?;
             writeln!(out, "      impact: {}", safe(g.impact))?;
+            if let Some(remedy) = g.remedy {
+                writeln!(out, "      -> {}", safe(remedy))?;
+            }
         }
     }
 
@@ -918,139 +885,17 @@ fn detail(out: &mut impl Write, a: &Assessment) -> io::Result<()> {
     Ok(())
 }
 
-fn statement_detail(out: &mut impl Write, facts: &StatementFacts) -> io::Result<()> {
-    writeln!(out)?;
-    writeln!(out, "  Statement")?;
-    writeln!(out, "    claim digest        {}", facts.claim_digest)?;
-    writeln!(
-        out,
-        "    signed bytes        {}",
-        facts.signed_statement_len
-    )?;
-    writeln!(
-        out,
-        "    algorithm           {}",
-        facts
-            .alg
-            .map(scitt_receipt::labels::alg::name)
-            .unwrap_or_else(|| "(none)".into())
-    )?;
-    writeln!(
-        out,
-        "    signature           {}",
-        tri(facts.signature_valid)
-    )?;
-    if let Some(subject) = &facts.leaf_subject {
-        writeln!(out, "    signing cert subject {}", safe(subject))?;
-    }
-    if let Some(iss) = &facts.cwt.iss {
-        writeln!(out, "    statement issuer    {}", safe(iss))?;
-    }
-    if let Some(sub) = &facts.cwt.sub {
-        writeln!(out, "    statement subject   {}", safe(sub))?;
-    }
-
-    for problem in &facts.problems {
-        writeln!(out, "    ! {}", safe(problem))?;
-    }
-    Ok(())
+/// Whether two messages say the same thing, ignoring the capital and full
+/// stop a gap adds to the diagnostic it was made from.
+fn same_text(a: &str, b: &str) -> bool {
+    let norm = |s: &str| s.trim_end_matches(['.', ' ']).to_lowercase();
+    norm(a) == norm(b)
 }
 
-fn receipts_detail(out: &mut impl Write, facts: &StatementFacts) -> io::Result<()> {
-    if facts.receipts_present == 0 {
-        writeln!(out)?;
-        writeln!(out, "  Receipts")?;
-        writeln!(
-            out,
-            "    none — this statement is signed, but not transparent"
-        )?;
-        return Ok(());
-    }
-    // Walked by position in the statement so an unreadable receipt keeps its
-    // place and number rather than vanishing, which would make a statement
-    // whose only receipt is unreadable look like one that carries none. Both
-    // lists are in statement order, so each is consumed once: a statement
-    // padded with junk blobs must not make this quadratic.
-    let mut unevaluable = facts.unevaluable_receipts.iter().peekable();
-    let mut evaluated = facts.receipts.iter().peekable();
-    for index in 0..facts.receipts_present {
-        if let Some(u) = unevaluable.next_if(|u| u.index == index) {
-            writeln!(out)?;
-            writeln!(out, "  Receipt {}", index + 1)?;
-            writeln!(out, "    could not be evaluated  {}", safe(&u.reason))?;
-            continue;
-        }
-        let Some(r) = evaluated.next_if(|r| r.index == index) else {
-            continue;
-        };
-        writeln!(out)?;
-        writeln!(out, "  Receipt {}", index + 1)?;
-        writeln!(
-            out,
-            "    receipt issuer      {}",
-            safe(r.issuer.as_deref().unwrap_or("(none)"))
-        )?;
-        writeln!(
-            out,
-            "    receipt key id      {}",
-            safe(r.kid.as_deref().unwrap_or("(none)"))
-        )?;
-        writeln!(
-            out,
-            "    registered at UTC   {}",
-            crate::display::optional_timestamp(r.registered_at)
-        )?;
-        writeln!(
-            out,
-            "    merkle root         {}",
-            safe(r.root.as_deref().unwrap_or("(not computed)"))
-        )?;
-        writeln!(
-            out,
-            "    key lookup          {}",
-            r.key_lookup
-                .as_ref()
-                .map(describe_lookup)
-                .unwrap_or("(not attempted)")
-        )?;
-        writeln!(
-            out,
-            "    root signature      {}",
-            tri(r.root_signature_valid)
-        )?;
-        writeln!(out, "    bound to statement  {}", tri(r.bound_to_statement))?;
-        for problem in &r.problems {
-            writeln!(out, "    ! {}", safe(problem))?;
-        }
-    }
-    Ok(())
-}
-
-fn policy_detail(out: &mut impl Write, decision: &PolicyDecision) -> io::Result<()> {
-    writeln!(out)?;
-    writeln!(
-        out,
-        "  Policy {} v{}",
-        safe(&decision.policy_id),
-        safe(&decision.policy_version)
-    )?;
-    for r in &decision.results {
-        // Spelled out rather than symbolic. "????" was memorable but told an
-        // auditor nothing about whether the rule was skipped or unanswerable.
-        let mark = match r.outcome {
-            Outcome::Pass => CheckState::Pass,
-            Outcome::Fail => CheckState::Fail,
-            Outcome::CannotEvaluate => CheckState::CannotEvaluate,
-        };
-        writeln!(
-            out,
-            "    [{}] {} — {}",
-            mark.label(),
-            safe(&r.name),
-            safe(&r.detail)
-        )?;
-    }
-    Ok(())
+/// One verdict-block line. Not wrapped: the verbose report prints values in
+/// full and on one line, so a phrase can be found with a plain search.
+fn verbose_field(out: &mut impl Write, label: &str, value: &str) -> io::Result<()> {
+    writeln!(out, "  {label:<LABEL_WIDTH$} {value}")
 }
 
 /// Describe a statement without verifying any part of it.
@@ -1766,26 +1611,6 @@ fn styled_banner(banner: &str, pass: bool, color: bool) -> String {
     format!("\u{1b}[{code}m{banner}\u{1b}[0m")
 }
 
-/// Render a tri-state honestly.
-///
-/// `None` prints as "not checked", never as a blank or a dash that could be
-/// skimmed as a pass.
-fn tri(value: Option<bool>) -> &'static str {
-    match value {
-        Some(true) => "valid",
-        Some(false) => "INVALID",
-        None => "not checked",
-    }
-}
-
-fn describe_lookup(lookup: &KeyLookup) -> &'static str {
-    match lookup {
-        KeyLookup::Found => "found",
-        KeyLookup::UnknownKid => "unknown kid — trust material may be stale",
-        KeyLookup::Revoked => "REVOKED",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{path_segment, styled_banner};
@@ -1832,7 +1657,7 @@ mod tests {
         let mut compact = Vec::new();
         super::summary(&mut compact, &assessment, false).unwrap();
         let mut verbose = Vec::new();
-        super::verify(&mut verbose, &assessment, true, false).unwrap();
+        super::verify(&mut verbose, &assessment, false).unwrap();
         let record = crate::record::build(&args, &assessment, 0);
         assert_eq!(record["appraisal"]["verdict"], "resource-transparent");
         for rendered in [
@@ -1877,9 +1702,15 @@ mod tests {
             detail: hostile.into(),
         });
         assessment.binding.detail = hostile.into();
+        assessment.not_checked.push(crate::outcome::Gap::new(
+            "HostileGap",
+            Category::Binding,
+            hostile,
+            "none",
+        ));
 
         let mut verbose = Vec::new();
-        super::verify(&mut verbose, &assessment, true, false).unwrap();
+        super::verify(&mut verbose, &assessment, false).unwrap();
         let mut summary = Vec::new();
         super::summary(&mut summary, &assessment, false).unwrap();
 
@@ -1999,13 +1830,66 @@ mod tests {
         assert!(text.contains("x freshness: CANNOT EVALUATE"), "{text}");
 
         let mut bytes = Vec::new();
-        super::verify(&mut bytes, &assessment, true, false).unwrap();
+        super::verify(&mut bytes, &assessment, false).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("  Limitations\n"), "{text}");
         assert!(
             text.contains("Receipt-key freshness is not established"),
             "{text}"
         );
+    }
+
+    /// The verbose verdict block says each thing once, failures first, and a
+    /// failure that is also a gap stays a failure.
+    #[test]
+    fn verbose_verdict_block_prints_each_item_once_and_failures_first() {
+        use crate::outcome::{Assessment, Category, Diagnostic, Gap, Trust, Verdict};
+
+        let mut a = Assessment::incomplete(
+            Verdict::CannotEvaluate,
+            Trust::acquired_key_set(),
+            Diagnostic::error("Primary", Category::Trust, "the reason", "Do this."),
+            Vec::new(),
+        );
+        a.diagnostics.push(Diagnostic::warning(
+            "Aside",
+            Category::Input,
+            "an aside",
+            "Do this.",
+        ));
+        a.diagnostics.push(Diagnostic::error(
+            "PolicyAssertionUnevaluable",
+            Category::Policy,
+            "policy assertion 'x' could not be evaluated",
+            "Supply the claim.",
+        ));
+        a.not_checked.push(Gap::new(
+            "PolicyAssertionUnevaluable",
+            Category::Policy,
+            "Policy assertion 'x' could not be evaluated.",
+            "this rule neither passed nor failed; it was skipped",
+        ));
+        let mut bytes = Vec::new();
+        super::verify(&mut bytes, &a, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches("\nVerdict\n").count(), 1, "{text}");
+        assert_eq!(text.matches("the reason").count(), 1, "{text}");
+        assert_eq!(text.matches("Do this.").count(), 1, "{text}");
+        assert_eq!(text.matches("could not be evaluated").count(), 1, "{text}");
+        assert!(
+            text.contains("    FAIL   PolicyAssertionUnevaluable [policy]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("impact: this rule neither passed nor failed"),
+            "{text}"
+        );
+        assert!(
+            text.find("FAIL   PolicyAssertionUnevaluable").unwrap()
+                < text.find("NOTICE Aside").unwrap(),
+            "{text}"
+        );
+        assert!(!text.contains("  Not checked"), "{text}");
     }
 
     fn ledger_assessment(verdict: crate::outcome::Verdict) -> crate::outcome::Assessment {
@@ -2248,7 +2132,7 @@ mod service_configuration_tests {
     fn render(a: &Assessment, verbose: bool) -> String {
         let mut bytes = Vec::new();
         if verbose {
-            super::verify(&mut bytes, a, true, false).unwrap();
+            super::verify(&mut bytes, a, false).unwrap();
         } else {
             super::summary(&mut bytes, a, false).unwrap();
         }
