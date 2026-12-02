@@ -92,12 +92,41 @@ impl Verdict {
         )
     }
 
-    /// The first word of human output: the instruction, not the description.
+    /// The first word of human output.
+    ///
+    /// Only a pass may read as one. Every other verdict leads with a word that
+    /// a reader scanning for "PASS" cannot mistake for it.
     pub fn banner(self) -> &'static str {
-        if self.is_pass() {
-            "PASS"
-        } else {
-            "STOP"
+        match self {
+            Verdict::ArtifactTransparent
+            | Verdict::ResourceTransparent
+            | Verdict::StatementTransparent => "PASS",
+            Verdict::Untrusted | Verdict::PolicyFailed | Verdict::ResourceFailed => "FAIL",
+            Verdict::CannotEvaluate => "CANNOT EVALUATE",
+            Verdict::UsageError => "USAGE ERROR",
+        }
+    }
+
+    /// The headline sentence: a fixed reading of the verdict in plain words.
+    ///
+    /// Fixed per verdict rather than assembled from findings, so it can never
+    /// say more than the verdict token beside it.
+    pub fn sentence(self) -> &'static str {
+        match self {
+            Verdict::ArtifactTransparent => {
+                "Artifact matches a transparent statement that meets policy"
+            }
+            Verdict::ResourceTransparent => {
+                "Statement meets policy and the resource evidence passed its scoped checks"
+            }
+            Verdict::StatementTransparent => "Statement is transparent and meets policy",
+            Verdict::Untrusted => "Do not deploy: the statement could not be trusted",
+            Verdict::PolicyFailed => "Statement does not meet policy",
+            Verdict::ResourceFailed => {
+                "Resource evidence does not meet the statement's requirements"
+            }
+            Verdict::CannotEvaluate => "Could not reach a decision; this is not a pass",
+            Verdict::UsageError => "The run could not be completed; this is not a pass",
         }
     }
 }
@@ -356,6 +385,10 @@ pub struct Gap {
     pub category: Category,
     pub message: String,
     pub impact: &'static str,
+    /// A short phrase naming what was not established, for the summary.
+    pub label: &'static str,
+    /// What the operator can do to close the gap, when anything can.
+    pub remedy: Option<&'static str>,
 }
 
 impl Gap {
@@ -365,12 +398,58 @@ impl Gap {
         message: impl Into<String>,
         impact: &'static str,
     ) -> Self {
+        let (label, remedy) = gap_label(code);
         Self {
             code,
             category,
             message: message.into(),
             impact,
+            label,
+            remedy,
         }
+    }
+}
+
+/// The summary wording for each gap code.
+///
+/// Looked up by code rather than passed at each construction site so that one
+/// code always reads the same, wherever it was raised. An unknown code falls
+/// back to a label that sends the reader to `--verbose` rather than to nothing.
+fn gap_label(code: &str) -> (&'static str, Option<&'static str>) {
+    match code {
+        "CertificateChainNotAnchoredExternally" => (
+            "signer root came from the statement itself",
+            Some("pass --trusted-roots to pin it"),
+        ),
+        "ArtifactBindingNotRequested" => ("which artifact this is (no --artifact)", None),
+        "RevocationNotChecked" => ("certificate revocation", None),
+        "CertificateChainNotValidated" => ("signer certificate chain", None),
+        "CertificateChainUnsupported" => ("signer certificate chain (unsupported)", None),
+        "NoCertificateChain" => ("signer certificate chain (none supplied)", None),
+        "ExternalSignerChainNotValidated" => ("detached signer's certificate chain", None),
+        "RootSourceFreshnessNotChecked" => ("freshness of the HTTPS root bundle", None),
+        "PolicyNotEvaluated" => ("relying-party policy", None),
+        "PolicyAssertionUnevaluable" => ("policy requirements that could not be evaluated", None),
+        "StatementChoiceNotAttested" => (
+            "which statement the ledger chose (discovered, not supplied)",
+            None,
+        ),
+        "AmdCertificateRevocationNotChecked" => ("AMD certificate revocation", None),
+        "GuestMeasurementNotAppraised" => {
+            ("guest software (launch measurement not compared)", None)
+        }
+        "MaaSigningKeyBindingNotEstablished" => {
+            ("which MAA service or key served the reports", None)
+        }
+        "MaaFreshnessNotEstablished" => ("report freshness (reports may be replayed)", None),
+        "MaaGuestEnforcementNotEstablished" => ("guest enforcement and UVM endorsement", None),
+        "MaaPlatformPolicyNotAppraised" => ("platform TCB and SVN policy", None),
+        "MaaCertificateValidityNotChecked" => ("MAA certificate validity and revocation", None),
+        "MaaCertificateScopeLimited" => ("certificates without MAA evidence", None),
+        "MaaVersionHeaderNotAttested" => ("MAA service version", None),
+        "MaaSavedMetadataUnsigned" => ("saved bundle metadata (unsigned)", None),
+        "MaaAppraisalLimitation" => ("further MAA appraisal limits (see --verbose)", None),
+        _ => ("further limits (see --verbose)", None),
     }
 }
 
@@ -436,7 +515,7 @@ impl Trust {
     pub fn describe(&self) -> &'static str {
         match self.mode {
             "acquired-key-set" => "key set acquired from the transparency service",
-            "no-key-set" => "none — no key set was obtained",
+            "no-key-set" => "none (no key set was obtained)",
             _ => "unsigned SCITT key set",
         }
     }
@@ -617,7 +696,8 @@ mod tests {
             Verdict::UsageError,
         ] {
             assert!(!v.is_pass(), "{} must not be a pass", v.as_str());
-            assert_eq!(v.banner(), "STOP");
+            assert_ne!(v.banner(), "PASS");
+            assert!(!v.sentence().contains("pass") || v.sentence().contains("not a pass"));
         }
     }
 

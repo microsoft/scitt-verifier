@@ -100,7 +100,7 @@ fn compact_verbose_and_disabled_progress_produce_identical_records_and_exits() {
 }
 
 #[test]
-fn artifact_stage_is_numbered_only_when_requested() {
+fn a_bound_pass_names_the_artifact_and_drops_the_unbound_caveat() {
     let result = std::env::temp_dir().join(format!(
         "scitt-compact-artifact-{}.json",
         std::process::id()
@@ -121,11 +121,20 @@ fn artifact_stage_is_numbered_only_when_requested() {
     std::fs::remove_file(result).unwrap();
     assert_eq!(output.status.code(), Some(0));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("[3/4] Check artifact binding"));
-    assert!(text.contains("[4/4] Evaluate relying-party policy"));
-    assert!(text.contains("\nPASS artifact-transparent\n"));
+    assert!(
+        text.starts_with("PASS  ") && text.contains("(artifact-transparent, exit 0)"),
+        "{text}"
+    );
+    assert!(flat(&text).contains("Artifact the statement payload is byte-identical"));
     assert!(!text.contains("artifact binding was not requested"));
+    assert!(!text.contains("no --artifact"), "{text}");
     assert!(!text.contains("Artifact binding:"));
+    assert!(output.stderr.is_empty(), "no narration without a terminal");
+}
+
+/// Summary lines wrap at word boundaries; phrases are matched on the words.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn adapter_policy(path: &Path) {
@@ -163,31 +172,34 @@ fn saved_evidence_never_claims_live_authentication_and_skipped_appraisal_is_name
     std::fs::remove_file(policy).unwrap();
     assert_eq!(output.status.code(), Some(3));
     let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("[4/5] Load saved evidence"), "{text}");
-    assert!(text.contains("[5/5] Appraise node evidence"), "{text}");
     assert!(
-        text.find("[4/5]").unwrap() < text.find("[5/5]").unwrap(),
+        text.starts_with("CANNOT EVALUATE  ") && text.contains("(cannot-evaluate, exit 3)"),
         "{text}"
     );
-    assert!(text.contains("NOT RUN"), "{text}");
-    assert!(
-        !text.contains("Connected to authenticated target"),
-        "{text}"
-    );
-    assert!(!text.contains("Resolving service certificate"), "{text}");
-    assert!(!text.contains("Check artifact binding"), "{text}");
-    assert!(
-        text.contains("Scope: No node evidence was appraised."),
-        "{text}"
-    );
+    // Every appraisal check that did not run is named as not having run.
+    for label in [
+        "Ledger identity/key binding",
+        "SNP and UVM validation",
+        "CCE policy / HOST_DATA",
+        "Enumerated-node coverage",
+    ] {
+        assert!(flat(&text).contains(label), "{label} not named:\n{text}");
+    }
+    assert!(flat(&text).contains(": CANNOT EVALUATE: "), "{text}");
+    assert!(!text.contains("PASS"), "{text}");
+    assert!(!text.contains("Scope"), "a non-pass has no scope:\n{text}");
+    assert!(!text.contains("onnected"), "{text}");
+    assert!(!text.contains("authenticated target"), "{text}");
+    assert!(!text.contains("live"), "{text}");
+    assert!(!text.contains("Artifact"), "{text}");
     #[cfg(not(feature = "adapter-azure-confidential-ledger"))]
     assert!(
-        text.contains("compiled without the Azure Confidential Ledger adapter"),
+        flat(&text).contains("compiled without the Azure Confidential Ledger adapter"),
         "{text}"
     );
     #[cfg(feature = "adapter-azure-confidential-ledger")]
     assert!(
-        text.contains("execution policy could not be read"),
+        flat(&text).contains("execution policy could not be read"),
         "{text}"
     );
 }
@@ -215,17 +227,16 @@ fn live_mode_refused_before_network_never_claims_a_connection() {
     assert_eq!(output.status.code(), Some(4));
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(
-        text.contains("[4/5] Authenticate target and collect evidence"),
-        "{text}"
-    );
-    assert!(text.contains("[5/5] Appraise node evidence"), "{text}");
-    assert!(text.contains("NOT RUN"), "{text}");
-    assert!(
-        !text.contains("Connected to authenticated target"),
+        text.starts_with("USAGE ERROR  ") && text.contains("(usage-error, exit 4)"),
         "{text}"
     );
     assert!(
-        !text.contains("Keys acquired through identity-service-backed TLS"),
+        flat(&text).contains("--ledger not-allowlisted.invalid is not in the policy's"),
         "{text}"
     );
+    assert!(text.contains("  Next "), "{text}");
+    assert!(!text.contains("PASS"), "{text}");
+    assert!(!text.contains("onnected"), "{text}");
+    assert!(!text.contains("Keys acquired"), "{text}");
+    assert!(!text.contains("Signed"), "nothing was verified:\n{text}");
 }

@@ -611,17 +611,32 @@ Copy-Item $fx/turin_vcek.pem $ev/vcek.der
 Get-Content $fx/turin_kds_ask.pem, $fx/turin_kds_ark.pem | Set-Content $ev/cert_chain.pem
 ```
 
-The end of the output:
+The output:
 
 ```text
-[5/5] Bind SNP report to the statement's device
-  PASS device-claim packaged soc part EXAMPLE-PART-1 revision A0 serial 59790FB1C39F35C1
-  PASS snp-report signed by a Turin VCEK that chains to AMD's pinned root, and the VCEK certifies the reported TCB
-  PASS tcb-floor Turin reported TCB 0x5100000004010101 meets the floor 0x5100000004010101
-  CANNOT EVALUATE freshness no nonce was supplied, so the report could have been produced at any time
-  PASS device-binding the statement's serial 59790FB1C39F35C1 is the hardware ID of the chip that signed the report
-
-STOP cannot-evaluate
+CANNOT EVALUATE  Could not reach a decision; this is not a pass  (cannot-evaluate, exit 3)
+  Signed      ES256, CN=example-envelope-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      corpus/amd-snp-device v1: 4/4 requirements met
+  Statement device claim    packaged soc part EXAMPLE-PART-1 revision A0 serial
+                            59790FB1C39F35C1
+  SNP report and AMD chain  signed by a Turin VCEK that chains to AMD's pinned
+                            root, and the VCEK certifies the reported TCB
+  Minimum TCB               Turin reported TCB 0x5100000004010101 meets the
+                            floor 0x5100000004010101
+  Device binding            the statement's serial 59790FB1C39F35C1 is the
+                            hardware ID of the chip that signed the report
+  x Report freshness: CANNOT EVALUATE: no nonce was supplied, so the report
+    could have been produced at any time
+  Note        launch measurement
+              6d6c354511d6f7c6d7504668903dc5bdc066a048b651840d8d03fb85299ebfa142fccf1d1b0baca496841bdf243619d4
+              (not compared with any endorsed value)
+  Next        Read the per-check detail above. A check this build cannot perform
+              is a limitation of the tool, not evidence about the service.
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  guest software (launch measurement not compared), AMD certificate
+              revocation, certificate revocation
 ```
 
 Exit code 3 is the right answer here. The statement, receipt and policy pass,

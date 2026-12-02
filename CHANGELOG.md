@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Readable verify output
+
+`verify` text output is now a short summary built from the completed
+assessment, the same in every flow. The verdict comes first as a fixed
+sentence with its exit code; what was established follows on one line each;
+a passing policy collapses to `N/M requirements met` and only failing
+requirements are listed. Fixable gaps print as `! label -> remedy` and the
+rest join one `Not proven` list. On a non-pass the primary diagnostic's action
+is printed once as `Next`. Output is always ASCII. Stage progress is shown on
+one transient stderr line only when stderr is a terminal; `--verbose` keeps the
+full transcript. Each `appraisal.notChecked` entry in JSON gains additive
+`label` and `remedy` fields; exit codes are unchanged. (#73)
+
 ### TAV 2.0.2 and crates.io readiness
 
 TEE-Attestation-Verification moves to the tav-2.0.2 release, which vendors

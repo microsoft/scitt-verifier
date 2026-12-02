@@ -380,13 +380,16 @@ scitt-verifier verify \
 ```
 
 ```text
-  PASS Signature valid; chain anchored to supplied trust roots
-  PASS Receipt #1: statement inclusion verified
-  ...
-  PASS requireChainToRootSha256 satisfied
-  PASS requireEku satisfied
-PASS statement-transparent
+PASS  Statement is transparent and meets policy  (statement-transparent, exit 0)
+  Signed      ...
+  Registered  ..., 1 receipt verified
+  Policy      ...: 6/6 requirements met
+  Not proven  which artifact this is (no --artifact), certificate revocation
 ```
+
+There is no `! signer root came from the statement itself` line: the chain is
+anchored to the supplied root. `--verbose` lists each requirement, including
+`requireChainToRootSha256` and `requireEku`, by name.
 
 Each element closes a different gap:
 

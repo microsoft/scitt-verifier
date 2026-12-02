@@ -33,16 +33,6 @@ const SCOPE: &str = "the chip that signed the supplied SNP report is the device 
      chip's hardware ID are assumed to be the same identifier, and AMD revocation is not \
      consulted";
 
-pub fn check_event(check: &AdapterCheck, detail: String) -> Event {
-    Event::finding(
-        Stage::Adapter,
-        &check.name,
-        None,
-        crate::progress_state(check.state),
-        detail,
-    )
-}
-
 pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
     let reason = reason.into();
     AdapterAssessment {

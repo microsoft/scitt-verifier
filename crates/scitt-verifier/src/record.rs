@@ -770,6 +770,8 @@ fn gap_json(g: &Gap) -> Value {
         "category": g.category.as_str(),
         "message": g.message,
         "impact": g.impact,
+        "label": g.label,
+        "remedy": g.remedy,
     })
 }
 

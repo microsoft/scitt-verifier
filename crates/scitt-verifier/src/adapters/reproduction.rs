@@ -34,16 +34,6 @@ const SCOPE: &str = "a supplied rebuild record matches the reproduction record t
      is operator-asserted; this does not establish that it was performed independently, that \
      any published image has these layers, or that any deployment runs them";
 
-pub fn check_event(check: &AdapterCheck, detail: String) -> Event {
-    Event::finding(
-        Stage::Adapter,
-        &check.name,
-        None,
-        crate::progress_state(check.state),
-        detail,
-    )
-}
-
 pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
     let reason = reason.into();
     AdapterAssessment {

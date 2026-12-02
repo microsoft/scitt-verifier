@@ -10,11 +10,10 @@ for every addition would make the version say nothing about compatibility.
 
 `verify` produces exactly one verdict.
 
-Text output defaults to a compact, append-only explanatory transcript followed
-by the verdict, its claim, scope, and limitations. `--verbose` (or `-v`) retains
-detailed progress and the completed evidence report, including successful
-measurements, certificate subjects, full node identities, and matching digests.
-No new flag is needed:
+Text output defaults to a short summary built only from the completed
+assessment. `--verbose` (or `-v`) instead prints the full stage transcript and
+the completed evidence report, including successful measurements, certificate
+subjects, full node identities, and matching digests. No new flag is needed:
 
 ```console
 scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy policy.json
@@ -22,53 +21,78 @@ scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy
 scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy policy.json --format json
 ```
 
-The compact transcript numbers the stages actually requested: inputs, statement
-verification (including receipt-key acquisition when online), optional artifact
-binding, relying-party policy, and optional resource evidence collection and
-appraisal. Resource mode does not add an artifact stage; the omitted binding is
-disclosed once in the limitations. Saved evidence is labelled as loading a
-bundle, never as an authenticated live connection. Missing prerequisites leave
-later stages visibly `NOT RUN`.
+A statement-only pass reads:
 
+```text
+PASS  Statement is transparent and meets policy  (statement-transparent, exit 0)
+  Signed      PS256, CN=example-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      corpus/fixture-mst v1: 4/4 requirements met
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  which artifact this is (no --artifact), certificate revocation
+```
+
+The summary's layout, in order:
+
+- **Headline.** The verdict first (`PASS`, `FAIL`, `CANNOT EVALUATE`,
+  `USAGE ERROR`), one fixed plain-English sentence per verdict, then the
+  verdict token and exit code in parentheses. Every non-pass sentence ends in
+  "this is not a pass".
+- **What was established.** `Signed`, `Registered` (receipts verified, or
+  `N of M receipts verified` when any did not), `Artifact` when one was
+  supplied, and `Policy` as `N/M requirements met`. A failing or unevaluable
+  requirement is listed beneath as `x name: STATE: detail`.
+- **Resource checks.** With an adapter, each passing check is one aligned
+  line; a check that did not pass is an `x` item with its state and detail.
+  Checks blocked by one cause are named together with that cause once. The
+  adapter's scope is printed on a pass only.
+- **Problems.** Error diagnostics as `x CODE: message`; warnings as `Note`
+  lines. On a non-pass, the primary diagnostic's action is printed once as
+  `Next`.
+- **Gaps.** A gap the reader can close is printed as `! label -> remedy`; every
+  other gap is joined into one `Not proven` list. These are the `label` and
+  `remedy` fields of each `notChecked` entry in JSON.
+
+Lines wrap at 80 columns with continuation lines indented, so nothing an
+untrusted value contains can start a line that looks like a headline. The
+summary never claims more than the assessment: it is rendered from the same
+`Assessment` as the JSON record and does not participate in deriving the
+verdict. Service configuration from `--online` is printed only with
+`--verbose`; JSON always carries all of it.
+
+Text output is always ASCII: `!` marks a fixable gap, `x` a failure, and `->`
+a remedy. There is no Unicode variant to fall back from, so a terminal that
+cannot render Unicode reads the same output as one that can.
+
+**Progress.** When standard error is an interactive terminal and `--verbose`
+is not set, the current stage is shown there on one transient line
+(`[2/4] Verify statement`) that is cleared when the run finishes. When standard
+error is not a terminal (CI, redirected, tests) nothing is narrated; only the
+summary is printed. `--verbose` prints the full transcript on stdout instead.
 Progress is emitted at the execution boundary of each stage; it is not
-reconstructed from the final result. Stage order and display numbering are
-presentation details, not an acceptance contract. The verdict, checks, and
-exit code continue to come only from the completed assessment.
-Transcript values are bounded and terminal control characters are escaped so
-an issuer, path, or remote diagnostic cannot forge another displayed line.
-The completed `--verbose` report applies the same escaping and bounding to
-every value it did not originate itself, at a larger limit because that report
-exists to be read in full.
+reconstructed from the final result, and stage numbering is a presentation
+detail, not an acceptance contract.
+
+All displayed values are bounded and terminal control characters are escaped,
+so an issuer, path, node ID, claim value, or remote diagnostic cannot forge
+another displayed line. The verbose report applies the same escaping at a
+larger limit because it exists to be read in full.
 `inspect` escapes on the same principle, and for a stronger reason: it
 authenticates nothing, so every value it shows is chosen by whoever produced
 the file. It does not shorten what it escapes — a control character becomes
 visible text rather than disappearing — so `--verbose` still prints claims in
 full.
-Individual receipt outcomes and policy assertion results are emitted during
-their respective stages; the later report remains a completed evidence view,
-not the source from which the transcript is reconstructed.
-The compact final block does not repeat the completed check list. It retains
-diagnostics (including output-write errors), trust limitations, and omitted
-checks. Verbose progress also has an assessment-summary stage. Neither view
-participates in deriving the verdict. Diagnostics retain their severity; a
-failure must not read like a notice. Where one cause blocks several adapter
-checks, its reason is given once and the remaining checks refer to that check.
+Diagnostics retain their severity; a failure must not read like a notice.
 
-Compact rendering explains work once, summarizes each subject, and expands
-exceptions. The MST checklist is printed **before** node appraisal. Each row is
-emitted only when that node completes, with separate service binding, SNP/UVM,
-and policy-match states. This is not a sequence of fleet-wide crypto passes.
-Node labels use a visibly shortened unique prefix plus a row number; the row
-number disambiguates identical IDs or prefixes too long to display safely.
-Row numbers are display references, not evidence of distinct authenticated nodes.
-Successes omit measurements and matching expected/observed values. Failures,
-cannot-evaluate findings, and other nonpassing states retain their details and
-available expected/observed values. Unknown adapter checks remain visible.
-After MST node appraisal, its two known excluded `cannot-evaluate` checks
-(report freshness and serving-connection binding) are omitted from compact
-output rather than repeated beneath the node table. Failures, prerequisite
-errors, and unknown checks are not filtered this way. Verbose output and JSON
-retain the full original findings.
+Verbose output numbers the stages actually requested: inputs, statement
+verification (including receipt-key acquisition when online), optional artifact
+binding, relying-party policy, and optional resource evidence collection and
+appraisal. Saved evidence is labelled as loading a bundle, never as an
+authenticated live connection. Missing prerequisites leave later stages
+visibly `NOT RUN`. Detailed receipt, acquisition-ledger, and adapter-node
+findings are grouped under their subject, and the completed assessment is
+labelled `Verdict`.
 
 MAA findings distinguish signed SNP evidence from collector metadata.
 Its required `snp-validation`, `cce-policy-host-data`, and
@@ -77,13 +101,6 @@ their policy commitments. A scoped pass does not establish MAA service
 identity, guest enforcement or freshness. The service version header is
 unsigned metadata, not an acceptance check; missing headers remain absent,
 never guessed.
-
-Compact output ends with the verdict, any diagnostics, and one line naming
-each not-checked gap by code (`Not checked: ArtifactBindingNotRequested, …`).
-The prose limitations — gap explanations, trust-material caveats, and the
-service configuration from `--online` — are printed only with `--verbose`,
-under `Not checked`, `Limitations`, and `Service configuration`. JSON always
-carries all of them.
 
 An authenticated-target success is emitted only after a pinned HTTPS request
 succeeds, not after constructing a TLS client. Collection/save completion is
@@ -98,11 +115,6 @@ Human timestamps are labelled UTC and include both Unix seconds and an RFC 3339
 instant. JSON keeps the original numeric values. Identity labels distinguish
 the statement issuer and subject, signing-certificate subject, receipt issuer
 and key ID, acquisition ledger, and appraised ledger node.
-
-Detailed receipt, acquisition-ledger, and adapter-node findings are grouped under
-their subject. Compact output uses short receipt results and node rows instead.
-The final verdict is separated by a blank line; verbose output additionally
-labels its completed assessment `Verdict`.
 
 When stdout is an interactive terminal, state and verdict tokens use restrained
 ANSI color. Redirected output, `TERM=dumb`, `NO_COLOR`, and JSON output remain
@@ -223,8 +235,8 @@ detect changes relative to its unsigned manifest, not substitution of both.
 
 The scope sentence and acquisition stage distinguish the two. The detailed
 report/record names nodes and records live evidence as *observed at* a time this
-run knows, or saved evidence as *recorded at* a collector-asserted time. Compact
-scope states the provenance without repeating full node IDs. Freshness and
+run knows, or saved evidence as *recorded at* a collector-asserted time. The
+summary's scope states the provenance without repeating full node IDs. Freshness and
 connection binding are `cannot-evaluate` either way.
 
 A ledger that could not be reached yields `cannot-evaluate`, not a failure: a

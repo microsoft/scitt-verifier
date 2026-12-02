@@ -189,12 +189,18 @@ fn the_text_verdict_states_its_scope() {
     );
     assert_eq!(run.code, 0, "{}", run.stdout);
     assert!(
-        run.stdout.contains("PASS resource-transparent"),
+        run.stdout.starts_with("PASS  ") && run.stdout.contains("(resource-transparent, exit 0)"),
         "{}",
         run.stdout
     );
+    // A pass on an operator-asserted rebuild must not read as an independent
+    // one. The summary wraps, so the words are matched, not the line breaks.
+    let words = run.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(
-        run.stdout.contains("not an independent rebuild"),
+        words.contains(
+            "The rebuild is operator-asserted; this does not establish that it was \
+             performed independently"
+        ),
         "{}",
         run.stdout
     );

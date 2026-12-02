@@ -11,6 +11,7 @@ mod live;
 mod load;
 mod maa;
 mod reproduction;
+#[cfg(test)]
 pub(crate) use maa::SCOPE as MAA_SCOPE;
 mod snp_device;
 
@@ -123,24 +124,15 @@ pub fn not_attempted(adapter: Adapter, reason: impl Into<String>) -> AdapterAsse
     }
 }
 
-pub fn check_event(
-    adapter: Adapter,
-    check: &AdapterCheck,
-    detail: String,
-    findings: &[AdapterFinding],
-) -> crate::progress::Event {
-    match adapter {
-        Adapter::AzureAttestation => crate::progress::Event::finding(
-            crate::progress::Stage::Adapter,
-            &check.name,
-            None,
-            crate::progress_state(check.state),
-            detail,
-        ),
-        Adapter::AzureConfidentialLedger => acl::check_event(check, detail, findings),
-        Adapter::ImageReproduction => reproduction::check_event(check, detail),
-        Adapter::AmdSnpDevice => snp_device::check_event(check, detail),
-    }
+/// One aggregate check as a transcript event.
+pub fn check_event(check: &AdapterCheck, detail: String) -> crate::progress::Event {
+    crate::progress::Event::finding(
+        crate::progress::Stage::Adapter,
+        &check.name,
+        None,
+        crate::progress_state(check.state),
+        detail,
+    )
 }
 
 pub fn appraise(

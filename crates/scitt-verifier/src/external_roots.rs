@@ -40,16 +40,13 @@ pub fn validate(policy: &Policy) -> Result<(), String> {
 
 pub fn acquire(policy: &Policy, deadline: Instant, progress: &mut dyn Sink) -> Vec<Observation> {
     acquire_with(policy, |url| {
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::ReceiptKeys,
-                "root-sources",
-                Some(url.to_string()),
-                progress::State::Started,
-                "acquiring policy-authorized signing roots over HTTPS",
-            )
-            .detail(),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::ReceiptKeys,
+            "root-sources",
+            Some(url.to_string()),
+            progress::State::Started,
+            "acquiring policy-authorized signing roots over HTTPS",
+        ));
         let observation = roots::acquire(url, crate::wall_clock(), deadline);
         let (state, detail) = match &observation.outcome {
             Ok(bundle) => (

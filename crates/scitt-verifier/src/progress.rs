@@ -68,55 +68,16 @@ pub struct Event {
     pub stage: Stage,
     pub check: Option<String>,
     pub subject: Option<String>,
-    pub compact_subject: Option<String>,
     pub state: State,
     pub message: String,
     pub expected: Option<String>,
     pub observed: Option<String>,
-    pub presentation: Presentation,
-}
-
-/// Presentation hints come from the owner of a check, not a renderer's list
-/// of domain-specific check identifiers. Unknown findings default to visible.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum Presentation {
-    #[default]
-    Normal,
-    Detail,
-    FinalLimitation,
-    Brief(String),
-    Context(String),
-    #[cfg_attr(not(feature = "adapter-azure-confidential-ledger"), allow(dead_code))]
-    Checklist {
-        checks: Vec<String>,
-        columns: Vec<String>,
-        subject_width: usize,
-    },
-    #[cfg_attr(not(feature = "adapter-azure-confidential-ledger"), allow(dead_code))]
-    Row(Vec<State>),
 }
 
 impl Event {
-    pub fn detail(mut self) -> Self {
-        self.presentation = Presentation::Detail;
-        self
-    }
-
-    pub fn brief(mut self, message: impl Into<String>) -> Self {
-        self.presentation = Presentation::Brief(message.into());
-        self
-    }
-
-    #[cfg_attr(not(feature = "adapter-azure-confidential-ledger"), allow(dead_code))]
-    pub fn subject_label(mut self, label: impl Into<String>) -> Self {
-        self.compact_subject = Some(label.into());
-        self
-    }
-
+    /// A fact about the run, such as which file or policy is being read.
     pub fn context(label: &str, value: impl Into<String>) -> Self {
-        let mut event = Self::stage(Stage::Inputs, State::Done, value);
-        event.presentation = Presentation::Context(label.into());
-        event
+        Self::finding(Stage::Inputs, label, None, State::Done, value)
     }
 
     pub fn stage(stage: Stage, state: State, message: impl Into<String>) -> Self {
@@ -124,12 +85,10 @@ impl Event {
             stage,
             check: None,
             subject: None,
-            compact_subject: None,
             state,
             message: message.into(),
             expected: None,
             observed: None,
-            presentation: Presentation::Normal,
         }
     }
 
@@ -144,12 +103,10 @@ impl Event {
             stage,
             check: Some(check.into()),
             subject,
-            compact_subject: None,
             state,
             message: message.into(),
             expected: None,
             observed: None,
-            presentation: Presentation::Normal,
         }
     }
 
@@ -166,12 +123,10 @@ impl Event {
             stage,
             check: Some(check.into()),
             subject,
-            compact_subject: None,
             state,
             message: message.into(),
             expected,
             observed,
-            presentation: Presentation::Normal,
         }
     }
 }
@@ -186,15 +141,13 @@ impl Sink for Noop {
     fn emit(&mut self, _event: Event) {}
 }
 
+/// The full stage transcript, printed by `--verbose`.
 pub struct Text<'a, W: Write> {
     out: &'a mut W,
     last_stage: Option<Stage>,
     last_group: Option<(Stage, String)>,
     color: bool,
     error: Option<io::Error>,
-    plan: Option<Vec<(Stage, String)>>,
-    visited: Vec<Stage>,
-    subject_width: usize,
 }
 
 impl<'a, W: Write> Text<'a, W> {
@@ -205,28 +158,47 @@ impl<'a, W: Write> Text<'a, W> {
             last_group: None,
             color,
             error: None,
-            plan: None,
-            visited: Vec::new(),
-            subject_width: 21,
         }
     }
 
-    pub fn compact(out: &'a mut W, color: bool, plan: Vec<(Stage, String)>) -> Self {
-        let mut sink = Self::new(out, color);
-        sink.plan = Some(plan);
-        sink
+    pub fn finish(self) -> io::Result<()> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+/// How much of a transient line is shown: short enough not to wrap on a
+/// typical terminal, because a wrapped line cannot be erased in place.
+const TRANSIENT_LIMIT: usize = 72;
+
+/// Narration for an interactive terminal.
+///
+/// One line, overwritten as each step starts and erased before the summary is
+/// printed, so nothing it says can be read as a result. Only the start of a
+/// step is shown; what the step found is the summary's to say.
+pub struct Transient<'a, W: Write> {
+    out: &'a mut W,
+    plan: Vec<(Stage, String)>,
+    shown: bool,
+    error: Option<io::Error>,
+}
+
+impl<'a, W: Write> Transient<'a, W> {
+    pub fn new(out: &'a mut W, plan: Vec<(Stage, String)>) -> Self {
+        Self {
+            out,
+            plan,
+            shown: false,
+            error: None,
+        }
     }
 
     pub fn finish(mut self) -> io::Result<()> {
-        if let Some(plan) = self.plan.clone() {
-            for (stage, _) in plan {
-                if !self.visited.contains(&stage) {
-                    self.emit(Event::stage(
-                        stage,
-                        State::NotRun,
-                        "Prerequisites did not complete",
-                    ));
-                }
+        if self.error.is_none() && self.shown {
+            if let Err(error) = write!(self.out, "\r\u{1b}[2K").and_then(|()| self.out.flush()) {
+                self.error = Some(error);
             }
         }
         match self.error {
@@ -234,164 +206,38 @@ impl<'a, W: Write> Text<'a, W> {
             None => Ok(()),
         }
     }
+}
 
-    fn compact_event(&mut self, event: &Event) -> io::Result<()> {
-        let success = matches!(event.state, State::Pass | State::Done | State::Started);
-        if event.presentation == Presentation::Detail && success {
-            return Ok(());
-        }
-        if event.presentation == Presentation::FinalLimitation
-            && event.state == State::CannotEvaluate
-        {
-            return Ok(());
-        }
-        if let Presentation::Context(label) = &event.presentation {
-            writeln!(
-                self.out,
-                "{} {}",
-                safe_text(label, SUBJECT_LIMIT),
-                safe_text(&event.message, VALUE_LIMIT)
-            )?;
-            return self.out.flush();
+impl<W: Write> Sink for Transient<'_, W> {
+    fn emit(&mut self, event: Event) {
+        if self.error.is_some() || event.state != State::Started {
+            return;
         }
         let stage = if event.stage == Stage::ReceiptKeys {
             Stage::Statement
         } else {
             event.stage
         };
-        if !self.visited.contains(&stage) {
-            let skipped: Vec<_> = self
-                .plan
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .take_while(|(candidate, _)| *candidate != stage)
-                .filter(|(candidate, _)| !self.visited.contains(candidate))
-                .map(|(candidate, _)| *candidate)
-                .collect();
-            for skipped in skipped {
-                self.compact_event(&Event::stage(
-                    skipped,
-                    State::NotRun,
-                    "Prerequisites did not complete",
-                ))?;
-            }
-            if let Some((index, (_, label))) = self
-                .plan
-                .as_ref()
-                .and_then(|plan| plan.iter().enumerate().find(|(_, (s, _))| *s == stage))
-            {
-                writeln!(
-                    self.out,
-                    "\n[{}/{}] {}",
-                    index + 1,
-                    self.plan.as_ref().unwrap().len(),
-                    label
-                )?;
-            }
-            self.visited.push(stage);
+        let step = self
+            .plan
+            .iter()
+            .position(|(s, _)| *s == stage)
+            .map(|i| format!("[{}/{}] ", i + 1, self.plan.len()))
+            .unwrap_or_default();
+        // The whole line is escaped, so the only control sequence that
+        // reaches the terminal is the one written here to erase it.
+        let line = safe_text(&format!("{step}{}", event.message), TRANSIENT_LIMIT);
+        let result = write!(self.out, "\r\u{1b}[2K{line}").and_then(|()| self.out.flush());
+        match result {
+            Ok(()) => self.shown = true,
+            Err(error) => self.error = Some(error),
         }
-        match &event.presentation {
-            Presentation::Checklist {
-                checks,
-                columns,
-                subject_width,
-            } => {
-                self.subject_width = (*subject_width).clamp(21, SUBJECT_LIMIT);
-                writeln!(self.out, "  Checks applied to each node:")?;
-                for line in checks {
-                    writeln!(self.out, "    {}", safe_text(line, VALUE_LIMIT))?;
-                }
-                self.table_row(
-                    "Node",
-                    columns
-                        .iter()
-                        .map(|column| format!("{:<16}", safe_text(column, SUBJECT_LIMIT))),
-                )?;
-            }
-            Presentation::Row(states) => {
-                let color = self.color;
-                self.table_row(
-                    &event.message,
-                    states.iter().map(|state| styled_token(*state, color, 16)),
-                )?;
-            }
-            _ => {
-                let brief = match &event.presentation {
-                    Presentation::Brief(message) if success => Some(message.as_str()),
-                    _ => None,
-                };
-                let message = safe_text(brief.unwrap_or(&event.message), VALUE_LIMIT);
-                let state = if event.state == State::Started {
-                    String::new()
-                } else {
-                    format!("{} ", styled_token(event.state, self.color, 0))
-                };
-                let check = if brief.is_none() {
-                    event
-                        .check
-                        .as_ref()
-                        .map(|v| format!("{} ", safe_text(v, SUBJECT_LIMIT)))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                let subject = if brief.is_some() {
-                    String::new()
-                } else {
-                    event
-                        .compact_subject
-                        .as_ref()
-                        .or(event.subject.as_ref())
-                        .map(|v| format!("[{}] ", safe_text(v, SUBJECT_LIMIT)))
-                        .unwrap_or_default()
-                };
-                writeln!(self.out, "  {state}{check}{subject}{message}")?;
-                if !success {
-                    for (label, value) in
-                        [("Expected", &event.expected), ("Observed", &event.observed)]
-                    {
-                        if let Some(value) = value {
-                            writeln!(self.out, "    {label}: {}", safe_text(value, VALUE_LIMIT))?;
-                        }
-                    }
-                }
-            }
-        }
-        // A buffered stdout must expose starts before the blocking work begins.
-        self.out.flush()
-    }
-
-    fn table_row(
-        &mut self,
-        subject: &str,
-        cells: impl IntoIterator<Item = String>,
-    ) -> io::Result<()> {
-        write!(
-            self.out,
-            "  {:<width$}",
-            safe_text(subject, SUBJECT_LIMIT),
-            width = self.subject_width
-        )?;
-        for cell in cells {
-            write!(self.out, "  {cell}")?;
-        }
-        writeln!(self.out)
     }
 }
 
 impl<W: Write> Sink for Text<'_, W> {
     fn emit(&mut self, event: Event) {
         if self.error.is_some() {
-            return;
-        }
-        if self.plan.is_some() {
-            if let Err(error) = self.compact_event(&event) {
-                self.error = Some(error);
-            }
-            return;
-        }
-        if matches!(event.presentation, Presentation::Row(_)) {
             return;
         }
 
@@ -533,83 +379,15 @@ pub(crate) fn safe_text(value: &str, limit: usize) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compact_table_headers_and_rows_share_visible_column_positions() {
-        for width in [21, 36] {
-            for color in [false, true] {
-                let mut bytes = Vec::new();
-                let mut sink =
-                    Text::compact(&mut bytes, color, vec![(Stage::Adapter, "Appraise".into())]);
-                let mut header = Event::stage(Stage::Adapter, State::Started, "Checking nodes");
-                header.presentation = Presentation::Checklist {
-                    checks: vec!["Check each node".into()],
-                    columns: vec![
-                        "Service binding".into(),
-                        "SNP / UVM".into(),
-                        "Policy match".into(),
-                    ],
-                    subject_width: width,
-                };
-                sink.emit(header);
-                for label in ["#1 5b84f348...", "#12 5b84f348abcdef0123456789..."] {
-                    if label.len() > width {
-                        continue;
-                    }
-                    let mut row = Event::stage(Stage::Adapter, State::Done, label);
-                    row.presentation =
-                        Presentation::Row(vec![State::Pass, State::Fail, State::CannotEvaluate]);
-                    sink.emit(row);
-                }
-                sink.finish().unwrap();
-                let text = String::from_utf8(bytes).unwrap();
-                let plain = text
-                    .replace("\u{1b}[32m", "")
-                    .replace("\u{1b}[1;31m", "")
-                    .replace("\u{1b}[33m", "")
-                    .replace("\u{1b}[0m", "");
-                let header = plain
-                    .lines()
-                    .find(|line| line.starts_with("  Node"))
-                    .unwrap();
-                for row in plain.lines().filter(|line| line.starts_with("  #")) {
-                    for (title, state) in [
-                        ("Service binding", "PASS"),
-                        ("SNP / UVM", "FAIL"),
-                        ("Policy match", "CANNOT EVALUATE"),
-                    ] {
-                        assert_eq!(header.find(title), row.find(state), "{plain}");
-                    }
-                    assert_eq!(row.find("PASS"), Some(2 + width + 2));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn compact_final_limitation_hint_never_hides_a_failure() {
-        let mut event = Event::finding(
-            Stage::Adapter,
-            "freshness",
-            None,
-            State::Fail,
-            "failure detail",
+    fn transient(events: Vec<Event>) -> String {
+        let mut bytes = Vec::new();
+        let mut sink = Transient::new(
+            &mut bytes,
+            vec![
+                (Stage::Inputs, "Read inputs".into()),
+                (Stage::Statement, "Verify".into()),
+            ],
         );
-        event.presentation = Presentation::FinalLimitation;
-        let text = compact(vec![event.clone()]);
-        assert!(text.contains("FAIL freshness failure detail"));
-        event.state = State::CannotEvaluate;
-        let mut bytes = Vec::new();
-        let mut verbose = Text::new(&mut bytes, false);
-        verbose.emit(event);
-        verbose.finish().unwrap();
-        assert!(String::from_utf8(bytes)
-            .unwrap()
-            .contains("CANNOT EVALUATE freshness failure detail"));
-    }
-
-    fn compact(events: Vec<Event>) -> String {
-        let mut bytes = Vec::new();
-        let mut sink = Text::compact(&mut bytes, false, vec![(Stage::Adapter, "Appraise".into())]);
         for event in events {
             sink.emit(event);
         }
@@ -618,123 +396,65 @@ mod tests {
     }
 
     #[test]
-    fn compact_only_hides_explicitly_summarized_successes() {
-        let success = Event::finding_with_values(
-            Stage::Adapter,
-            "known",
-            Some("node".into()),
-            State::Pass,
-            "measurement full-hash",
-            Some("same-hash".into()),
-            Some("same-hash".into()),
-        )
-        .detail();
-        let unknown = Event::finding(
-            Stage::Adapter,
-            "future-check",
-            None,
-            State::Pass,
-            "new finding",
-        );
-        let mut events = vec![success.clone(), unknown];
-        for state in [
-            State::Fail,
-            State::CannotEvaluate,
-            State::NotRun,
-            State::NotChecked,
-            State::Notice,
-        ] {
-            let mut event = success.clone();
-            event.state = state;
-            events.push(event);
-        }
-        let text = compact(events);
-        assert!(text.contains("PASS future-check new finding"));
-        assert!(!text.contains("PASS known"));
-        for state in [
-            "FAIL",
-            "CANNOT EVALUATE",
-            "NOT RUN",
-            "NOT CHECKED",
-            "NOTICE",
-        ] {
-            assert!(
-                text.contains(&format!("{state} known [node] measurement full-hash")),
-                "{text}"
-            );
-        }
-        assert_eq!(text.matches("Expected: same-hash").count(), 5);
-        assert_eq!(text.matches("Observed: same-hash").count(), 5);
-    }
-
-    #[test]
-    fn compact_context_and_exceptions_are_escaped_and_bounded() {
-        let text = compact(vec![
-            Event::context("Verifying", format!("bad\n\u{1b}[2J{}", "x".repeat(500))),
-            Event::finding_with_values(
-                Stage::Adapter,
-                "check\nspoof",
-                Some("full-id".into()),
-                State::Fail,
-                "mismatch\r\n",
-                Some("expected\tvalue".into()),
-                Some("observed".into()),
-            )
-            .subject_label("short\nid"),
+    fn transient_narration_shows_only_starts_and_is_erased_at_the_end() {
+        let text = transient(vec![
+            Event::stage(Stage::Inputs, State::Started, "Reading..."),
+            Event::finding(Stage::Inputs, "policy", None, State::Pass, "PASS forged"),
+            Event::stage(Stage::ReceiptKeys, State::Started, "Fetching keys..."),
         ]);
-        assert!(text.contains("bad\\n\\u{1b}[2J"));
-        assert!(text.contains("..."));
-        assert!(text.contains("check\\nspoof [short\\nid] mismatch\\r\\n"));
-        assert!(text.contains("Expected: expected\\tvalue"));
-        assert!(text.contains("Observed: observed"));
-        assert!(!text.contains('\u{1b}'));
-        assert!(!text.contains("full-id"));
-        assert!(text.lines().all(|line| line.len() < 410));
+        assert!(text.contains("[1/2] Reading..."), "{text:?}");
+        assert!(text.contains("[2/2] Fetching keys..."), "{text:?}");
+        assert!(!text.contains("PASS"), "{text:?}");
+        assert!(!text.contains('\n'), "{text:?}");
+        assert!(text.ends_with("\r\u{1b}[2K"), "{text:?}");
     }
 
     #[test]
-    fn start_is_flushed_before_completion_and_skipped_stages_are_ordered() {
+    fn transient_lines_are_escaped_and_bounded() {
+        let text = transient(vec![Event::stage(
+            Stage::Inputs,
+            State::Started,
+            format!("bad\nPASS\u{1b}[2J{}", "x".repeat(500)),
+        )]);
+        let shown = text.trim_start_matches("\r\u{1b}[2K");
+        let shown = shown.trim_end_matches("\r\u{1b}[2K");
+        assert!(shown.contains("bad\\nPASS\\u{1b}[2J"), "{text:?}");
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\n'),
+            "{text:?}"
+        );
+        assert!(shown.ends_with("..."), "{text:?}");
+        assert!(shown.chars().count() <= TRANSIENT_LIMIT + 3, "{text:?}");
+    }
+
+    #[test]
+    fn nothing_to_erase_writes_nothing() {
+        assert_eq!(transient(Vec::new()), "");
+    }
+
+    #[test]
+    fn transient_start_is_flushed_before_the_step_runs() {
         use std::cell::RefCell;
         use std::rc::Rc;
-        struct Observed(Rc<RefCell<Vec<u8>>>, Rc<RefCell<usize>>);
+        struct Observed(Rc<RefCell<usize>>);
         impl Write for Observed {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.borrow_mut().extend_from_slice(bytes);
                 Ok(bytes.len())
             }
             fn flush(&mut self) -> io::Result<()> {
-                *self.1.borrow_mut() += 1;
+                *self.0.borrow_mut() += 1;
                 Ok(())
             }
         }
-        let bytes = Rc::new(RefCell::new(Vec::new()));
         let flushes = Rc::new(RefCell::new(0));
-        let mut out = Observed(bytes.clone(), flushes.clone());
-        let mut sink = Text::compact(
-            &mut out,
-            false,
-            vec![
-                (Stage::Inputs, "Read inputs".into()),
-                (Stage::Evidence, "Load evidence".into()),
-                (Stage::Adapter, "Appraise".into()),
-            ],
-        );
-        sink.emit(Event::stage(Stage::Inputs, State::Started, "Reading..."));
-        assert!(*flushes.borrow() > 0);
-        let before = String::from_utf8(bytes.borrow().clone()).unwrap();
-        assert!(before.contains("Reading..."));
-        assert!(!before.contains("DONE"));
-        sink.emit(Event::stage(Stage::Inputs, State::Done, "Loaded"));
-        sink.emit(Event::stage(Stage::Adapter, State::NotRun, "No evidence"));
-        sink.finish().unwrap();
-        let text = String::from_utf8(bytes.borrow().clone()).unwrap();
-        assert!(text.find("[2/3]").unwrap() < text.find("[3/3]").unwrap());
-        assert_eq!(text.matches("[2/3]").count(), 1);
-        assert_eq!(text.matches("NOT RUN").count(), 2);
+        let mut out = Observed(flushes.clone());
+        let mut sink = Transient::new(&mut out, Vec::new());
+        sink.emit(Event::stage(Stage::Inputs, State::Started, "Reading"));
+        assert_eq!(*flushes.borrow(), 1);
     }
 
     #[test]
-    fn compact_sink_retains_output_errors() {
+    fn sinks_retain_output_errors() {
         struct Broken;
         impl Write for Broken {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -745,7 +465,11 @@ mod tests {
             }
         }
         let mut out = Broken;
-        let mut sink = Text::compact(&mut out, false, Vec::new());
+        let mut sink = Transient::new(&mut out, Vec::new());
+        sink.emit(Event::stage(Stage::Inputs, State::Started, "Reading"));
+        assert_eq!(sink.finish().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let mut out = Broken;
+        let mut sink = Text::new(&mut out, false);
         sink.emit(Event::stage(Stage::Inputs, State::Started, "Reading"));
         assert_eq!(sink.finish().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }

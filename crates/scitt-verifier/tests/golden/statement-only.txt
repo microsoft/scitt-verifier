@@ -1,0 +1,8 @@
+PASS  Statement is transparent and meets policy  (statement-transparent, exit 0)
+  Signed      PS256, CN=example-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      corpus/fixture-mst v1: 4/4 requirements met
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  which artifact this is (no --artifact), certificate revocation
+(exit 0)

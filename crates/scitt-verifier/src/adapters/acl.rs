@@ -27,62 +27,10 @@ use scitt_receipt::base64::Alphabet;
 use scitt_receipt::Sign1;
 
 use super::{AdapterAssessment, EvidenceSource};
+#[cfg(feature = "adapter-azure-confidential-ledger")]
 use crate::outcome::AdapterFinding;
 use crate::outcome::{AdapterCheck, CheckState};
-use crate::progress::Presentation;
 use crate::progress::{Event, Sink, Stage, State};
-
-pub fn check_event(check: &AdapterCheck, detail: String, findings: &[AdapterFinding]) -> Event {
-    let mut event = Event::finding(
-        Stage::Adapter,
-        &check.name,
-        None,
-        crate::progress_state(check.state),
-        detail,
-    );
-    if compact_limitation(check, findings).is_some() {
-        event.presentation = Presentation::FinalLimitation;
-        return event;
-    }
-    let count = findings
-        .iter()
-        .filter(|finding| finding.check == "cce-policy-host-data")
-        .count();
-    if count == 0 {
-        return event;
-    }
-    match check.name.as_str() {
-        "ledger-identity-binding" | "snp-uvm-validation" => event.detail(),
-        "cce-policy-host-data" => event.brief(format!(
-            "All {count} assessed nodes match expected policy commitment"
-        )),
-        "node-coverage" => event.brief("Required coverage of assessed snapshot satisfied"),
-        _ => event,
-    }
-}
-
-/// Only excluded, unevaluable checks after node appraisal are known
-/// limitations. Compact output omits them, like every other limitation, and
-/// `--verbose` shows them in full. Prerequisite errors and future required
-/// checks stay visible.
-pub fn compact_limitation(
-    check: &AdapterCheck,
-    findings: &[AdapterFinding],
-) -> Option<&'static str> {
-    if check.state != CheckState::CannotEvaluate
-        || required_checks().contains(&check.name)
-        || !findings
-            .iter()
-            .any(|finding| finding.check == "cce-policy-host-data")
-    {
-        return None;
-    }
-    match check.name.as_str() {
-        "freshness" => Some("Report freshness was not established."),
-        "connection-binding" => Some("Binding to the serving connection was not established."),
-        _ => None,
-    }
-}
 
 pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
     let reason = reason.into();
@@ -381,41 +329,13 @@ pub fn appraise_evidence(
         }
     }
 
-    let ids: Vec<_> = bundle
-        .nodes
-        .iter()
-        .map(|node| node.node_id.as_str())
-        .collect();
-    let labels = node_labels(&ids);
-    let mut checklist = Event::stage(
+    progress.emit(Event::stage(
         Stage::Adapter,
         State::Started,
         "Appraising each candidate node...",
-    );
-    checklist.presentation = Presentation::Checklist {
-        checks: vec![
-            "Authenticate SNP report using AMD endorsement certificates".into(),
-            "Verify UVM endorsement and binding to reported measurement".into(),
-            "Apply configured platform, TCB and UVM version requirements".into(),
-            "Bind attested node key to target service identity".into(),
-            "Compare policy commitment with statement-derived hash".into(),
-        ],
-        columns: vec![
-            "Service binding".into(),
-            "SNP / UVM".into(),
-            "Policy match".into(),
-        ],
-        subject_width: labels
-            .iter()
-            .map(|label| label.chars().count())
-            .max()
-            .unwrap_or(21),
-    };
-    progress.emit(checklist);
-    let mut index = 0;
+    ));
     let appraisal = match acl::appraise_with(&bundle, &policy_digest, &requirements, &mut |node| {
-        emit_node(node, &labels[index], progress);
-        index += 1;
+        emit_node(node, progress);
     }) {
         Ok(a) => a,
         Err(e) => return not_attempted(format!("the evidence could not be appraised: {e}")),
@@ -488,70 +408,18 @@ pub fn appraise_evidence(
 }
 
 #[cfg(feature = "adapter-azure-confidential-ledger")]
-fn emit_node(node: &acl::NodeOutcome, label: &str, progress: &mut dyn Sink) {
-    let mut row = Event::stage(Stage::Adapter, State::Done, label);
-    row.presentation = Presentation::Row(vec![
-        crate::progress_state(map_state(node.identity_binding)),
-        crate::progress_state(map_state(node.attestation)),
-        crate::progress_state(map_state(node.host_data_match)),
-    ]);
-    progress.emit(row);
+fn emit_node(node: &acl::NodeOutcome, progress: &mut dyn Sink) {
     for finding in node_findings(std::slice::from_ref(node)) {
-        progress.emit(node_event(finding, label));
+        progress.emit(Event::finding_with_values(
+            Stage::Adapter,
+            finding.check,
+            Some(finding.subject),
+            crate::progress_state(finding.state),
+            finding.detail,
+            finding.expected,
+            finding.observed,
+        ));
     }
-}
-
-#[cfg(feature = "adapter-azure-confidential-ledger")]
-fn node_event(finding: AdapterFinding, label: &str) -> Event {
-    let summarized = matches!(
-        finding.check.as_str(),
-        "ledger-identity-binding" | "snp-uvm-validation" | "cce-policy-host-data" | "node-coverage"
-    );
-    let event = Event::finding_with_values(
-        Stage::Adapter,
-        finding.check,
-        Some(finding.subject),
-        crate::progress_state(finding.state),
-        finding.detail,
-        finding.expected,
-        finding.observed,
-    )
-    .subject_label(label);
-    if summarized {
-        event.detail()
-    } else {
-        event
-    }
-}
-
-#[cfg(feature = "adapter-azure-confidential-ledger")]
-fn node_labels(ids: &[&str]) -> Vec<String> {
-    ids.iter()
-        .enumerate()
-        .map(|(index, id)| {
-            let chars: Vec<_> = id.chars().collect();
-            let mut length = 8.min(chars.len());
-            while length < chars.len()
-                && ids.iter().enumerate().any(|(other, candidate)| {
-                    other != index
-                        && candidate
-                            .chars()
-                            .take(length)
-                            .eq(chars[..length].iter().copied())
-                })
-            {
-                length += 1;
-            }
-            let prefix: String = chars[..length].iter().collect();
-            let label = if length < chars.len() {
-                format!("{prefix}...")
-            } else {
-                prefix
-            };
-            // Very long or identical IDs still get distinct bounded row references.
-            format!("#{} {}", index + 1, crate::progress::safe_text(&label, 72))
-        })
-        .collect()
 }
 
 #[cfg(feature = "adapter-azure-confidential-ledger")]
@@ -674,88 +542,6 @@ fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compact_only_defers_known_excluded_inabilities_after_appraisal() {
-        let findings = [AdapterFinding {
-            check: "cce-policy-host-data".into(),
-            subject: "node".into(),
-            state: CheckState::Pass,
-            detail: "matched".into(),
-            expected: None,
-            observed: None,
-        }];
-        for name in [
-            "freshness",
-            "connection-binding",
-            "unknown-check",
-            "node-coverage",
-        ] {
-            for state in [
-                CheckState::Pass,
-                CheckState::Fail,
-                CheckState::CannotEvaluate,
-                CheckState::NotChecked,
-            ] {
-                let check = AdapterCheck {
-                    name: name.into(),
-                    label: name.into(),
-                    state,
-                    detail: "original detail".into(),
-                };
-                let deferred = matches!(name, "freshness" | "connection-binding")
-                    && state == CheckState::CannotEvaluate;
-                assert_eq!(compact_limitation(&check, &findings).is_some(), deferred);
-                assert_eq!(
-                    check_event(&check, check.detail.clone(), &findings).presentation
-                        == Presentation::FinalLimitation,
-                    deferred
-                );
-                assert!(
-                    compact_limitation(&check, &[]).is_none(),
-                    "prerequisite reasons must remain visible"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn unknown_and_nonpass_aggregate_checks_are_never_hidden() {
-        for state in [
-            CheckState::Pass,
-            CheckState::Fail,
-            CheckState::CannotEvaluate,
-            CheckState::NotChecked,
-        ] {
-            let check = AdapterCheck {
-                name: "future-check".into(),
-                label: "Future check".into(),
-                state,
-                detail: "important".into(),
-            };
-            let event = check_event(&check, check.detail.clone(), &[]);
-            assert_eq!(event.presentation, crate::progress::Presentation::Normal);
-            assert_eq!(event.message, "important");
-            assert_eq!(event.state, crate::progress_state(state));
-        }
-    }
-
-    #[cfg(feature = "adapter-azure-confidential-ledger")]
-    #[test]
-    fn node_labels_are_visibly_shortened_unique_and_bounded() {
-        let ids = ["12345678aaaa0000", "12345678aaab0000", "short", "short"];
-        let labels = node_labels(&ids);
-        assert_eq!(labels[0], "#1 12345678aaaa...");
-        assert_eq!(labels[1], "#2 12345678aaab...");
-        assert_eq!(labels[2], "#3 short");
-        assert_eq!(labels[3], "#4 short");
-        let long = "x".repeat(200);
-        let labels = node_labels(&[&long, &long]);
-        assert_ne!(labels[0], labels[1]);
-        assert!(labels
-            .iter()
-            .all(|label| label.len() < 80 && label.ends_with("...")));
-    }
-
     #[cfg(feature = "adapter-azure-confidential-ledger")]
     fn test_node() -> acl::NodeOutcome {
         use acl::{CheckState::Pass, NodeOutcome};
@@ -773,46 +559,7 @@ mod tests {
 
     #[cfg(feature = "adapter-azure-confidential-ledger")]
     #[test]
-    fn successful_node_is_one_row_without_hashes_but_verbose_keeps_evidence() {
-        let node = test_node();
-        let mut bytes = Vec::new();
-        let mut sink = crate::progress::Text::compact(
-            &mut bytes,
-            false,
-            vec![(Stage::Adapter, "Appraise node evidence".into())],
-        );
-        emit_node(&node, "#1 12345678...", &mut sink);
-        sink.finish().unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert_eq!(text.lines().count(), 3, "{text}");
-        assert_eq!(text.matches("PASS").count(), 3);
-        assert!(text.contains("#1 12345678..."));
-        for value in [
-            "measurement",
-            "expected-full-hash",
-            "Expected:",
-            "Observed:",
-            &node.node_id,
-        ] {
-            assert!(!text.contains(value), "{text}");
-        }
-        let mut bytes = Vec::new();
-        let mut sink = crate::progress::Text::new(&mut bytes, false);
-        emit_node(&node, "#1 12345678...", &mut sink);
-        sink.finish().unwrap();
-        let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains(&node.node_id));
-        assert!(text.contains("measurement full-measurement"));
-        assert!(text.contains("Expected: expected-full-hash"));
-        assert!(text.contains("Observed: expected-full-hash"));
-        // The identity counted for coverage is the attested key, and a
-        // verbose reader is shown which one this entry turned out to be.
-        assert!(text.contains("attested-key-hash"), "{text}");
-    }
-
-    #[cfg(feature = "adapter-azure-confidential-ledger")]
-    #[test]
-    fn node_mismatch_expands_values_and_unevaluated_checks() {
+    fn verbose_node_findings_keep_the_compared_values() {
         use acl::CheckState;
         let mut node = test_node();
         node.host_data_match = CheckState::Fail;
@@ -820,36 +567,17 @@ mod tests {
         node.observed_host_data = Some("different-full-hash".into());
         node.detail = "authenticated commitment differs; platform requirements not reached".into();
         let mut bytes = Vec::new();
-        let mut sink = crate::progress::Text::compact(
-            &mut bytes,
-            false,
-            vec![(Stage::Adapter, "Appraise".into())],
-        );
-        emit_node(&node, "#1 12345678...", &mut sink);
+        let mut sink = crate::progress::Text::new(&mut bytes, false);
+        emit_node(&node, &mut sink);
         sink.finish().unwrap();
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("FAIL cce-policy-host-data [#1 12345678...]"));
-        assert!(text.contains("CANNOT EVALUATE snp-uvm-validation"));
+        assert!(text.contains(&node.node_id));
         assert!(text.contains("platform requirements not reached"));
         assert!(text.contains("Expected: expected-full-hash"));
         assert!(text.contains("Observed: different-full-hash"));
-    }
-
-    #[cfg(feature = "adapter-azure-confidential-ledger")]
-    #[test]
-    fn new_node_findings_are_not_silently_absorbed_by_the_row() {
-        let finding = AdapterFinding {
-            check: "new-domain-check".into(),
-            subject: "node".into(),
-            state: CheckState::Pass,
-            detail: "new result".into(),
-            expected: None,
-            observed: None,
-        };
-        assert_eq!(
-            node_event(finding, "#1 node").presentation,
-            Presentation::Normal
-        );
+        // The identity counted for coverage is the attested key, and a
+        // verbose reader is shown which one this entry turned out to be.
+        assert!(text.contains("attested-key-hash"), "{text}");
     }
 
     /// Every check must be named even when no appraisal ran.

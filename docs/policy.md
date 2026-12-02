@@ -777,12 +777,14 @@ A mistyped *name* resolves to nothing and is refused when the policy is read:
 
 ```console
 $ scitt-verifier verify --policy typo.json ...
-STOP usage-error
-  protectedHeaders[2].alg names 'RS257', which this build does not know.
-  Accepting it would mean a rule that can never match reported as a rule that
-  ran. Known names: ES256, ES384, ES512, PS256, PS384, PS512, RS256, RS384,
-  RS512, EdDSA, SHA-256, SHA-384, SHA-512. For an algorithm outside this list,
-  address it by identifier with int.
+USAGE ERROR  The run could not be completed; this is not a pass  (usage-error, exit 4)
+  x PolicyMalformed: protectedHeaders[2].alg names 'RS257', which this build
+    does not know. Accepting it would mean a rule that can never match reported
+    as a rule that ran. Known names: ES256, ES384, ES512, PS256, PS384, PS512,
+    RS256, RS384, RS512, EdDSA, SHA-256, SHA-384, SHA-512. For an algorithm
+    outside this list, address it by identifier with int.
+  Next        Fix the policy document. A policy this tool cannot parse is a
+              policy nobody is enforcing.
 ```
 
 Exit 4, before any signature is checked. Reports name both sides, so a refusal

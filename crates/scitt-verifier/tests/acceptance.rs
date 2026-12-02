@@ -68,6 +68,7 @@ fn signer_name_filters_match_der_rendered_components() {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -86,6 +87,27 @@ fn has_line(output: &str, expected: &str) -> bool {
     output.lines().any(|line| line == expected)
 }
 
+/// The headline names the gate word and the exit code; matching both keeps a
+/// test from accepting a line that merely mentions a verdict.
+fn has_verdict(output: &str, banner: &str, verdict: &str) -> bool {
+    output.lines().any(|line| {
+        line.starts_with(&format!("{banner}  ")) && line.contains(&format!("({verdict}, exit "))
+    })
+}
+
+/// The summary wraps long lines at word boundaries; a phrase is matched on
+/// the words, not on where a line happened to break.
+fn flat(output: &str) -> String {
+    output.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A summary failure item: `x <name>: ...`, indented under its area.
+fn has_failure_item(output: &str, name: &str) -> bool {
+    output
+        .lines()
+        .any(|line| line.starts_with("  x ") && line[4..].starts_with(&format!("{name}: ")))
+}
+
 fn transcript(output: &str) -> &str {
     output.split("\nDetails\n").next().unwrap_or(output)
 }
@@ -93,14 +115,15 @@ fn transcript(output: &str) -> &str {
 fn has_progress_finding(output: &str, state: &str, check: &str) -> bool {
     transcript(output).lines().any(|line| {
         let line = line.trim_start();
-        line.starts_with(state) && line[state.len()..].split_whitespace().next() == Some(check)
+        (line.starts_with(state) && line[state.len()..].split_whitespace().next() == Some(check))
+            || line.starts_with(&format!("x {check}: {state}"))
     })
 }
 
 fn has_pass_verdict(output: &str) -> bool {
     output
         .lines()
-        .any(|line| line.starts_with("PASS ") && line.contains("-transparent"))
+        .any(|line| line.starts_with("PASS ") && line.contains("-transparent, exit 0)"))
 }
 
 #[test]
@@ -110,9 +133,16 @@ fn a_genuine_statement_without_an_artifact_is_only_statement_transparent() {
     let r = verify(&[]);
     assert_eq!(r.code, 0, "stdout:\n{}\nstderr:\n{}", r.stdout, r.stderr);
     assert!(
-        r.stdout.starts_with("Verifying ") && r.stdout.contains("[1/3] Read inputs\n"),
-        "text verification must report work as it happens: {}",
         r.stdout
+            .starts_with("PASS  Statement is transparent and meets policy")
+            && has_verdict(&r.stdout, "PASS", "statement-transparent"),
+        "the verdict comes first and names its scope: {}",
+        r.stdout
+    );
+    assert!(
+        r.stderr.is_empty(),
+        "progress narration is for a terminal; a redirected run prints only the summary: {}",
+        r.stderr
     );
     assert!(
         !r.stdout.contains('\u{1b}'),
@@ -120,36 +150,22 @@ fn a_genuine_statement_without_an_artifact_is_only_statement_transparent() {
         r.stdout
     );
     assert!(
-        has_line(&r.stdout, "PASS statement-transparent"),
-        "the transcript must end in the scoped decision: {}",
-        r.stdout
-    );
-    assert!(
-        r.stdout
-            .contains("Not checked: ArtifactBindingNotRequested"),
+        flat(&r.stdout).contains("which artifact this is (no --artifact)"),
         "an unbound pass must say so: {}",
-        r.stdout
-    );
-    assert!(
-        transcript(&r.stdout)
-            .contains("PASS Signature valid; chain consistent with its embedded root")
-            && transcript(&r.stdout).contains("ArtifactBindingNotRequested"),
-        "statement facts and omitted checks must precede the completed report: {}",
         r.stdout
     );
     assert!(
         !r.stdout.contains("signing certificate subject:")
             && !r.stdout.contains("claim digest")
             && !r.stdout.contains("receipt key id"),
-        "compact successes must not dump raw evidence identities and hashes: {}",
+        "the summary must not dump raw evidence identities and hashes: {}",
         r.stdout
     );
     assert!(
-        r.stdout.contains("\n\nPASS statement-transparent\n")
-            && !r.stdout.contains("Statement signature:")
+        !r.stdout.contains("Statement signature:")
             && !r.stdout.contains("Receipt inclusion:")
-            && r.stdout.lines().count() <= 36,
-        "the scoped result must be visually separated as the final verdict block: {}",
+            && r.stdout.lines().count() <= 10,
+        "the default output is one short summary: {}",
         r.stdout
     );
     assert!(
@@ -230,7 +246,7 @@ fn an_appended_broken_receipt_does_not_deny_the_gate() {
     // changes nothing. An operator who wants the stricter rule asks for it, and
     // `an_appended_receipt_fails_a_policy_that_pins_the_count` covers that.
     let policy = corpus(&["policies", "fixture-mst-unpinned-count.json"]);
-    let r = run(&[
+    let args = [
         "verify",
         "--statement",
         &statement,
@@ -238,14 +254,15 @@ fn an_appended_broken_receipt_does_not_deny_the_gate() {
         &keys,
         "--policy",
         &policy,
-    ]);
+    ];
+    let r = run(&args);
     assert_eq!(
         r.code, 0,
         "a genuine receipt still verifies, so the gate must pass:\n{}",
         r.stdout
     );
     assert!(
-        has_line(&r.stdout, "PASS statement-transparent"),
+        has_verdict(&r.stdout, "PASS", "statement-transparent"),
         "{}",
         r.stdout
     );
@@ -253,15 +270,24 @@ fn an_appended_broken_receipt_does_not_deny_the_gate() {
     // reported, because a file that grew a receipt in transit is worth knowing
     // about even when it changes nothing.
     assert!(
-        r.stdout.contains("ReceiptRootSignatureInvalid"),
+        flat(&r.stdout).contains("1 of 2 receipts verified")
+            && flat(&r.stdout).contains("receipt 2: the Merkle root signature did not verify"),
         "the disregarded receipt must still be reported: {}",
         r.stdout
     );
+    let mut verbose = args.to_vec();
+    verbose.push("--verbose");
+    let v = run(&verbose);
     assert!(
-        transcript(&r.stdout)
+        v.stdout.contains("ReceiptRootSignatureInvalid"),
+        "{}",
+        v.stdout
+    );
+    assert!(
+        transcript(&v.stdout)
             .contains("the ledger's signature over the Merkle root did not verify"),
         "receipt diagnostics must be emitted while the statement stage runs: {}",
-        r.stdout
+        v.stdout
     );
     assert!(
         !r.stdout.contains("Do not deploy"),
@@ -396,7 +422,7 @@ fn an_unreadable_receipt_is_not_reported_as_no_receipt() {
         "an unreadable receipt proves nothing:\n{}",
         r.stdout
     );
-    assert!(r.stdout.contains("This is not a pass"), "{}", r.stdout);
+    assert!(r.stdout.contains("this is not a pass"), "{}", r.stdout);
     assert!(
         !r.stdout.contains("NoReceipt "),
         "a present receipt must not be reported as absent: {}",
@@ -407,10 +433,14 @@ fn an_unreadable_receipt_is_not_reported_as_no_receipt() {
         "the operator must not be told to register a registered statement: {}",
         r.stdout
     );
-    assert!(r.stdout.contains("ReceiptUnevaluable"), "{}", r.stdout);
+    assert!(
+        flat(&r.stdout).contains("receipt 1: could not be evaluated"),
+        "{}",
+        r.stdout
+    );
     assert!(r.stdout.contains("NoVerifiedReceipt"), "{}", r.stdout);
     assert!(
-        r.stdout.contains("Re-fetch the transparent statement"),
+        flat(&r.stdout).contains("Re-fetch the transparent statement"),
         "the action must follow what stopped verification: {}",
         r.stdout
     );
@@ -467,7 +497,7 @@ fn stale_trust_material_exits_three_not_one() {
         &policy,
     ]);
     assert_eq!(r.code, 3, "{}", r.stdout);
-    assert!(r.stdout.contains("This is not a pass"));
+    assert!(r.stdout.contains("this is not a pass"));
     assert!(
         r.stdout.contains("ReceiptKeyUnknown"),
         "stale keys must be named, not left for the reader to infer: {}",
@@ -482,7 +512,11 @@ fn stale_trust_material_exits_three_not_one() {
     // would sit among the trust limitations, and a reader scanning for what
     // stopped the run would find nothing that looked like a failure.
     assert!(
-        has_progress_finding(&r.stdout, "FAIL", "ReceiptKeyUnknown"),
+        has_failure_item(&r.stdout, "ReceiptKeyUnknown")
+            && !r
+                .stdout
+                .lines()
+                .any(|l| l.trim_start().starts_with("Note") && l.contains("ReceiptKeyUnknown")),
         "a diagnostic that decided the verdict must not render as a notice: {}",
         r.stdout
     );
@@ -503,9 +537,13 @@ fn a_policy_that_rejects_the_issuer_exits_two() {
         &policy,
     ]);
     assert_eq!(r.code, 2, "{}", r.stdout);
-    assert!(has_line(&r.stdout, "STOP policy-failed"));
     assert!(
-        r.stdout.contains("PolicyAssertionFailed"),
+        has_verdict(&r.stdout, "FAIL", "policy-failed"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        has_progress_finding(&r.stdout, "FAIL", "issuer"),
         "a policy failure must name the assertion that stopped it: {}",
         r.stdout
     );
@@ -554,7 +592,7 @@ fn a_matching_artifact_binds() {
     let r = verify(&["--artifact", &artifact, "--binding-mode", "payload-bytes"]);
     assert_eq!(r.code, 0, "{}", r.stdout);
     assert!(
-        has_line(&r.stdout, "PASS artifact-transparent"),
+        has_verdict(&r.stdout, "PASS", "artifact-transparent"),
         "a bound run must claim the artifact, not just the statement: {}",
         r.stdout
     );
@@ -1240,8 +1278,7 @@ fn a_requested_binding_that_cannot_be_performed_is_never_a_pass() {
         r.stdout
     );
     assert!(
-        !has_line(&r.stdout, "PASS artifact-transparent")
-            && !has_line(&r.stdout, "PASS statement-transparent"),
+        !has_pass_verdict(&r.stdout) && !r.stdout.contains("PASS "),
         "an unevaluable binding must not produce an overall pass: {}",
         r.stdout
     );
@@ -1320,6 +1357,7 @@ fn verify_with_subject_policy(name: &str, criteria: &str) -> Run {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -1394,6 +1432,7 @@ fn verify_with_issuer_policy(name: &str, criteria: &str) -> Run {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -1540,6 +1579,7 @@ fn verify_with_header_policy_options(name: &str, list: &str, extra: &[&str]) -> 
     let policy_path = policy.display().to_string();
     let mut args = vec![
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -1817,6 +1857,7 @@ fn a_nested_path_read_from_inspect_can_be_pasted_into_a_policy() {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -1967,6 +2008,7 @@ fn verify_cbor_header_fixture(name: &str, assertions: &str) -> Run {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -2067,6 +2109,7 @@ fn verify_nested_fixture(name: &str, assertions: &str) -> Run {
     let keys = corpus(&["fixtures", "mst-test-scitt-keys.cbor"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--scitt-keys",
@@ -3092,7 +3135,7 @@ fn online_without_an_issuer_allowlist_refuses_before_reaching_the_network() {
         r.stdout
     );
     assert!(
-        r.stdout.contains("none — no key set was obtained"),
+        r.stdout.contains("none (no key set was obtained)"),
         "the trust line must say nothing was obtained: {}",
         r.stdout
     );
@@ -3136,6 +3179,7 @@ fn a_receipt_naming_an_unlisted_service_causes_no_request() {
     let policy = corpus(&["policies", "example-dr-pair.json"]);
     let r = run(&[
         "verify",
+        "--verbose",
         "--statement",
         &statement,
         "--policy",

@@ -9,8 +9,7 @@ use scitt_policy::{Outcome, PolicyDecision};
 use scitt_receipt::{CborValue, KeyLookup, Sign1, StatementFacts};
 use std::io::{self, Write};
 
-use crate::cli::{BindingMode, VerifyArgs};
-use crate::outcome::{Assessment, CheckState, Verdict};
+use crate::outcome::{Assessment, CheckState, Severity, Verdict};
 use crate::progress::safe_text;
 
 /// How much of one untrusted value the verbose report will print.
@@ -79,101 +78,161 @@ pub fn verify(out: &mut impl Write, a: &Assessment, verbose: bool, color: bool) 
     Ok(())
 }
 
-/// The transcript already carries check results. Keep the final decision and
-/// limitations, including diagnostics added while writing persistent records.
-pub fn compact(
-    out: &mut impl Write,
-    a: &Assessment,
-    args: &VerifyArgs,
-    color: bool,
-) -> io::Result<()> {
-    writeln!(
-        out,
-        "\n{}",
-        styled_verdict(a.verdict.banner(), a.verdict.as_str(), color)
-    )?;
-    let claim = match a.verdict {
-        Verdict::StatementTransparent => "Statement signature and receipt inclusion verified; relying-party policy satisfied.",
-        Verdict::ArtifactTransparent => "Supplied artifact matches the verified statement; relying-party policy satisfied.",
-        Verdict::ResourceTransparent if args.adapter == Some(crate::cli::Adapter::ImageReproduction) => "Verified statement's reproduction record matches the supplied rebuild; relying-party policy satisfied.",
-        Verdict::ResourceTransparent if args.adapter == Some(crate::cli::Adapter::AzureAttestation) => "AMD-authenticated SNP report HOST_DATA matches SHA-256 of the accepted statement execution policy.",
-        Verdict::ResourceTransparent if args.adapter == Some(crate::cli::Adapter::AmdSnpDevice) => "Verified statement's device produced the supplied fresh SNP report; relying-party policy satisfied.",
-        Verdict::ResourceTransparent => "Verified statement and assessed node evidence satisfy the scoped resource requirements.",
-        Verdict::CannotEvaluate => "This is not a pass. The tool could not answer the requested question.",
-        _ => "The requested acceptance requirements were not met.",
-    };
-    writeln!(out, "{claim}")?;
-    if a.trust.mode == "no-key-set" {
-        writeln!(out, "Trust material: {}", a.trust.describe())?;
-    }
-    if args.adapter == Some(crate::cli::Adapter::ImageReproduction) {
-        writeln!(
-            out,
-            "Scope: The rebuild is operator-supplied; not an independent rebuild, and not proof that a published image or deployment has these layers."
-        )?;
-    } else if args.adapter == Some(crate::cli::Adapter::AzureAttestation) {
-        if a.adapter_findings.is_empty() {
-            writeln!(out, "No MAA certificate evidence was appraised.")?;
-        }
-        let label = if a.verdict == Verdict::ResourceTransparent {
-            "Scope"
-        } else {
-            "Scope of a pass"
+/// Width of the label column in the summary.
+const LABEL_WIDTH: usize = 11;
+
+/// How much of one untrusted value the summary prints. The summary is the view
+/// meant to fit on a screen; the verbose report prints values in full.
+const SUMMARY_LIMIT: usize = 384;
+
+/// Lines are wrapped at word boundaries to this width where they can be.
+const WRAP_WIDTH: usize = 80;
+
+fn short(value: &str) -> String {
+    safe_text(value, SUMMARY_LIMIT)
+}
+
+/// The default human output: one summary, built only from the assessment.
+///
+/// Verdict first, then one line per area. Only what did not pass expands.
+/// Everything printed here is also in the record, so the text can never say
+/// something the record does not.
+pub fn summary(out: &mut impl Write, a: &Assessment, color: bool) -> io::Result<()> {
+    writeln!(out, "{}", headline_line(a, color))?;
+
+    if let Some(facts) = &a.facts {
+        let algorithm = facts
+            .alg
+            .map(scitt_receipt::labels::alg::name)
+            .unwrap_or_else(|| "algorithm unavailable".into());
+        let signer = match &facts.leaf_subject {
+            Some(subject) => format!("{}, {}", short(&algorithm), short(subject)),
+            None => short(&algorithm),
         };
-        writeln!(out, "{label}: {}.", crate::adapters::MAA_SCOPE)?;
-        if args.binding_mode == BindingMode::SavedEvidence {
-            writeln!(
-                out,
-                "Saved bundle metadata is unsigned and collector-asserted."
-            )?;
-        }
-    } else if args.adapter == Some(crate::cli::Adapter::AmdSnpDevice) {
-        writeln!(
+        field(
             out,
-            "Scope: Identifies the chip that answered; the guest's software is not appraised, and the BOM serial is taken to be the chip's hardware ID."
+            "Signed",
+            &with_state(a.checks.statement_signature, signer),
         )?;
-    } else if args.adapter.is_some() {
-        let scope = if a.adapter_findings.is_empty() {
-            "No node evidence was appraised."
-        } else if args.binding_mode == BindingMode::LiveEvidence {
-            "Evidence from the authenticated target during this run; assessed snapshot only, not proof of full service membership or distinct authenticated nodes."
+
+        let verified: Vec<_> = facts
+            .receipts
+            .iter()
+            .filter(|r| r.fully_verified())
+            .collect();
+        let mut issuers: Vec<String> = Vec::new();
+        for issuer in verified.iter().filter_map(|r| r.issuer.as_deref()) {
+            let issuer = short(issuer);
+            if !issuers.contains(&issuer) {
+                issuers.push(issuer);
+            }
+        }
+        let registered = if a.checks.receipt_inclusion == CheckState::Pass {
+            // A receipt that did not verify is still counted, so a pass on one
+            // of two receipts never reads as a pass on both.
+            let count = if verified.len() == facts.receipts_present {
+                format!(
+                    "{} receipt{} verified",
+                    verified.len(),
+                    if verified.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "{} of {} receipts verified",
+                    verified.len(),
+                    facts.receipts_present
+                )
+            };
+            format!("{}, {count}", issuers.join(", "))
         } else {
-            "Saved evidence only; bundle origin and service anchor are collector-asserted, not authenticated acquisition provenance. Assessed snapshot only, not proof of full service membership or distinct authenticated nodes."
+            with_state(
+                a.checks.receipt_inclusion,
+                format!(
+                    "{} of {} receipts verified",
+                    verified.len(),
+                    facts.receipts_present
+                ),
+            )
         };
-        writeln!(out, "Scope: {scope}")?;
+        field(out, "Registered", &registered)?;
     }
 
-    for diagnostic in &a.diagnostics {
-        if diagnostic.code == "ResourceAppraisalScoped"
-            || a.not_checked.iter().any(|gap| {
-                gap.code == diagnostic.code
-                    && diagnostic.severity == crate::outcome::Severity::Warning
-            })
-        {
-            continue;
-        }
-        let message = if diagnostic.code == "ResourceAppraisalNote"
-            && diagnostic
-                .message
-                .starts_with("the statement's execution policy matches the pinned digest ")
-        {
-            "Statement-derived policy commitment matches the configured pin."
-        } else {
-            &diagnostic.message
-        };
-        let severity = match diagnostic.severity {
-            crate::outcome::Severity::Error => "FAIL",
-            crate::outcome::Severity::Warning => "NOTICE",
-        };
-        writeln!(
+    if a.binding.outcome != crate::outcome::Binding::NotRequested {
+        field(
             out,
-            "{severity} {} {}",
-            diagnostic.code,
-            safe_text(message, 384)
+            "Artifact",
+            &with_state(a.checks.artifact_binding, short(&a.binding.detail)),
         )?;
-        if diagnostic.severity == crate::outcome::Severity::Error {
-            writeln!(out, "  Action: {}", safe_text(diagnostic.action, 384))?;
+    }
+
+    if let Some(decision) = &a.decision {
+        let met = decision
+            .results
+            .iter()
+            .filter(|r| r.outcome == Outcome::Pass)
+            .count();
+        field(
+            out,
+            "Policy",
+            &format!(
+                "{} v{}: {met}/{} requirements met",
+                short(&decision.policy_id),
+                short(&decision.policy_version),
+                decision.results.len()
+            ),
+        )?;
+        for result in decision
+            .results
+            .iter()
+            .filter(|r| r.outcome != Outcome::Pass)
+        {
+            let state = match result.outcome {
+                Outcome::Fail => CheckState::Fail,
+                _ => CheckState::CannotEvaluate,
+            };
+            item(
+                out,
+                "x",
+                &format!(
+                    "{}: {}",
+                    short(&result.name),
+                    with_state(state, short(&result.detail))
+                ),
+            )?;
         }
+    }
+
+    if a.trust.mode == "no-key-set" {
+        field(out, "Keys", a.trust.describe())?;
+    }
+
+    let adapter = adapter_summary(out, a)?;
+    // The scope is what bounds a resource pass, so it is printed whole: a
+    // shortened scope could drop the qualifier that keeps it honest.
+    if a.verdict == Verdict::ResourceTransparent {
+        if let Some(scope) = a
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "ResourceAppraisalScoped")
+        {
+            let scope = scope
+                .message
+                .strip_prefix("this result is scoped: ")
+                .unwrap_or(&scope.message);
+            field(out, "Scope", &safe(scope))?;
+        }
+    }
+
+    let shown: Vec<_> = a
+        .diagnostics
+        .iter()
+        .filter(|d| !shown_elsewhere(a, d, &adapter))
+        .collect();
+    for d in shown.iter().filter(|d| d.severity == Severity::Error) {
+        item(out, "x", &format!("{}: {}", d.code, short(&d.message)))?;
+    }
+    for d in shown.iter().filter(|d| d.severity == Severity::Warning) {
+        field(out, "Note", &short(&d.message))?;
     }
     if let Some(primary) = &a.primary {
         if !a
@@ -181,36 +240,200 @@ pub fn compact(
             .iter()
             .any(|d| d.code == primary.code && d.message == primary.message)
         {
-            writeln!(
+            item(
                 out,
-                "FAIL {} {}\n  Action: {}",
-                primary.code,
-                safe_text(&primary.message, 384),
-                safe_text(primary.action, 384)
+                "x",
+                &format!("{}: {}", primary.code, short(&primary.message)),
             )?;
         }
-    }
-    // Limitations and the service configuration are verbose-only. What was
-    // not checked is still named, by code, so a compact pass never reads as
-    // covering more than it did.
-    if !a.not_checked.is_empty() {
-        let codes: Vec<&str> = a.not_checked.iter().map(|g| g.code).collect();
-        writeln!(out, "Not checked: {}.", safe_text(&codes.join(", "), 384))?;
-    }
-    let configured = a
-        .acquisition
-        .as_ref()
-        .is_some_and(|x| !x.configurations.is_empty());
-    writeln!(
-        out,
-        "{} shown with --verbose.",
-        if configured {
-            "Limitations and the service configuration are"
-        } else {
-            "Limitations are"
+        // One next step, and only when the run did not pass: a pass has no
+        // action to take, and repeating every diagnostic's action buries the
+        // one that matters.
+        if !a.verdict.is_pass() {
+            field(out, "Next", &short(primary.action))?;
         }
-    )?;
+    }
+
+    // Gaps the operator can close come first, each with what to do; the rest
+    // are inherent to this run and read as one list.
+    let mut fixable: Vec<String> = Vec::new();
+    let mut not_proven: Vec<String> = Vec::new();
+    for gap in &a.not_checked {
+        match gap.remedy {
+            Some(remedy) => {
+                let line = format!("{} -> {remedy}", gap.label);
+                if !fixable.contains(&line) {
+                    fixable.push(line);
+                }
+            }
+            None => {
+                if !not_proven.iter().any(|l| l == gap.label) {
+                    not_proven.push(gap.label.to_string());
+                }
+            }
+        }
+    }
+    for label in adapter.not_proven {
+        if !not_proven.contains(&label) {
+            not_proven.push(label);
+        }
+    }
+    for line in &fixable {
+        item(out, "!", line)?;
+    }
+    if !not_proven.is_empty() {
+        field(out, "Not proven", &not_proven.join(", "))?;
+    }
+
+    if a.acquisition
+        .as_ref()
+        .is_some_and(|x| !x.configurations.is_empty())
+    {
+        writeln!(out, "  Service configuration is shown with --verbose.")?;
+    }
     Ok(())
+}
+
+/// What the adapter section printed, so the rest of the summary does not
+/// repeat it.
+struct AdapterShown {
+    /// A non-passing check was printed as a failure item.
+    failure_items: bool,
+    /// The details printed as failure items.
+    details: Vec<String>,
+    /// Labels of checks outside the adapter's claim that did not pass.
+    not_proven: Vec<String>,
+}
+
+fn adapter_summary(out: &mut impl Write, a: &Assessment) -> io::Result<AdapterShown> {
+    let mut shown = AdapterShown {
+        failure_items: false,
+        details: Vec::new(),
+        not_proven: Vec::new(),
+    };
+    let checks = &a.checks.adapter;
+    if checks.is_empty() {
+        return Ok(shown);
+    }
+
+    let passed: Vec<_> = checks
+        .iter()
+        .filter(|c| c.state == CheckState::Pass)
+        .collect();
+    let width = passed
+        .iter()
+        .map(|c| short(&c.label).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(LABEL_WIDTH - 1);
+    for check in &passed {
+        let label = short(&check.label);
+        wrap(
+            out,
+            &format!("  {label:<width$}  "),
+            2 + width + 2,
+            &short(&check.detail),
+        )?;
+    }
+
+    // A check the adapter declared outside its claim bounds a pass rather
+    // than deciding it, so on a pass it is a limit, not a failure. A failed
+    // check is always a failure, and on a non-pass every unfinished check is
+    // part of the reason.
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for check in checks.iter().filter(|c| c.state != CheckState::Pass) {
+        let required = a.checks.adapter_required.contains(&check.name);
+        if check.state != CheckState::Fail && !required && a.verdict.is_pass() {
+            shown.not_proven.push(short(&check.label).to_lowercase());
+            continue;
+        }
+        shown.details.push(check.detail.clone());
+        let detail = with_state(check.state, short(&check.detail));
+        match groups.iter_mut().find(|(d, _)| *d == detail) {
+            Some((_, labels)) => labels.push(short(&check.label)),
+            None => groups.push((detail, vec![short(&check.label)])),
+        }
+    }
+    for (detail, labels) in groups {
+        item(out, "x", &format!("{}: {detail}", labels.join(", ")))?;
+        shown.failure_items = true;
+    }
+
+    Ok(shown)
+}
+
+/// Whether a diagnostic's content is already on screen in another line.
+///
+/// Only ever true when the other line carries the same failure: a diagnostic
+/// is never skipped merely because it is long or repetitive.
+fn shown_elsewhere(a: &Assessment, d: &crate::outcome::Diagnostic, adapter: &AdapterShown) -> bool {
+    match d.code {
+        // Each failing assertion is printed under the policy line.
+        "PolicyAssertionFailed" | "PolicyAssertionUnevaluable" => a.decision.is_some(),
+        // Printed as the adapter's failure items.
+        "ResourceCheckFailed" | "ResourceAppraisalIncomplete" => adapter.failure_items,
+        // Printed as the scope line or as the adapter's claim.
+        "ResourceAppraisalScoped" => true,
+        // The same words as a failure item already printed.
+        "ResourceAppraisalNote" => adapter.details.contains(&d.message),
+        // A warning that restates a gap is shown once, as the gap.
+        _ => d.severity == Severity::Warning && a.not_checked.iter().any(|gap| gap.code == d.code),
+    }
+}
+
+fn headline_line(a: &Assessment, color: bool) -> String {
+    let banner = styled_banner(a.verdict.banner(), a.verdict.is_pass(), color);
+    format!(
+        "{banner}  {}  ({}, exit {})",
+        a.verdict.sentence(),
+        a.verdict.as_str(),
+        a.verdict.exit_code()
+    )
+}
+
+/// A check's value, prefixed with its state unless it passed.
+fn with_state(state: CheckState, text: String) -> String {
+    if state == CheckState::Pass {
+        text
+    } else {
+        format!("{}: {text}", state.label())
+    }
+}
+
+fn field(out: &mut impl Write, label: &str, value: &str) -> io::Result<()> {
+    wrap(
+        out,
+        &format!("  {label:<LABEL_WIDTH$} "),
+        2 + LABEL_WIDTH + 1,
+        value,
+    )
+}
+
+fn item(out: &mut impl Write, mark: &str, text: &str) -> io::Result<()> {
+    wrap(out, &format!("  {mark} "), 4, text)
+}
+
+/// Write `first` followed by `text`, wrapped at spaces.
+///
+/// `text` is already escaped, so it holds no line breaks of its own, and every
+/// continuation line is indented: nothing from an untrusted value can reach
+/// the start of a line.
+fn wrap(out: &mut impl Write, first: &str, indent: usize, text: &str) -> io::Result<()> {
+    let mut line = first.to_string();
+    let mut empty = true;
+    for word in text.split(' ') {
+        if !empty && line.chars().count() + 1 + word.chars().count() > WRAP_WIDTH {
+            writeln!(out, "{}", line.trim_end())?;
+            line = " ".repeat(indent);
+            empty = true;
+        }
+        if !empty {
+            line.push(' ');
+        }
+        line.push_str(word);
+        empty = false;
+    }
+    writeln!(out, "{}", line.trim_end())
 }
 
 /// Caveats that apply to the run as a whole rather than to one gap.
@@ -357,11 +580,7 @@ fn json_lines(
 fn headline(out: &mut impl Write, a: &Assessment, color: bool) -> io::Result<()> {
     writeln!(out, "Verdict")?;
     writeln!(out, "-------")?;
-    writeln!(
-        out,
-        "{}",
-        styled_verdict(a.verdict.banner(), a.verdict.as_str(), color)
-    )?;
+    writeln!(out, "{}", headline_line(a, color))?;
     writeln!(out)?;
 
     if let Some(d) = &a.primary {
@@ -1375,13 +1594,12 @@ fn print_labels(prefix: &str, labels: &[String]) {
     println!("{prefix} {}", escaped.join(", "));
 }
 
-fn styled_verdict(banner: &str, verdict: &str, color: bool) -> String {
-    let text = format!("{banner} {verdict}");
+fn styled_banner(banner: &str, pass: bool, color: bool) -> String {
     if !color {
-        return text;
+        return banner.to_string();
     }
-    let code = if banner == "PASS" { "1;32" } else { "1;31" };
-    format!("\u{1b}[{code}m{text}\u{1b}[0m")
+    let code = if pass { "1;32" } else { "1;31" };
+    format!("\u{1b}[{code}m{banner}\u{1b}[0m")
 }
 
 /// Render a tri-state honestly.
@@ -1406,7 +1624,7 @@ fn describe_lookup(lookup: &KeyLookup) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_segment, styled_verdict};
+    use super::{path_segment, styled_banner};
     use scitt_receipt::CborValue;
 
     #[test]
@@ -1448,7 +1666,7 @@ mod tests {
         );
         assessment.primary = None;
         let mut compact = Vec::new();
-        super::compact(&mut compact, &assessment, &args, false).unwrap();
+        super::summary(&mut compact, &assessment, false).unwrap();
         let mut verbose = Vec::new();
         super::verify(&mut verbose, &assessment, true, false).unwrap();
         let record = crate::record::build(&args, &assessment, 0);
@@ -1458,7 +1676,10 @@ mod tests {
             String::from_utf8(verbose).unwrap(),
             serde_json::to_string(&record).unwrap(),
         ] {
-            assert!(rendered.contains(crate::adapters::MAA_SCOPE), "{rendered}");
+            // Wrapping may move a word to the next line; the words, in order,
+            // are what must survive.
+            let flat = rendered.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(flat.contains(crate::adapters::MAA_SCOPE), "{rendered}");
             assert!(!rendered.contains("MAA enforces policy"), "{rendered}");
             assert!(!rendered.contains("service enforces policy"), "{rendered}");
         }
@@ -1493,48 +1714,56 @@ mod tests {
         });
         assessment.binding.detail = hostile.into();
 
-        let mut bytes = Vec::new();
-        super::verify(&mut bytes, &assessment, true, false).unwrap();
-        let text = String::from_utf8(bytes).unwrap();
+        let mut verbose = Vec::new();
+        super::verify(&mut verbose, &assessment, true, false).unwrap();
+        let mut summary = Vec::new();
+        super::summary(&mut summary, &assessment, false).unwrap();
 
-        assert!(text.contains("\\n"), "{text}");
-        assert!(text.contains("\\r"), "{text}");
-        assert!(text.contains("\\u{1b}"), "{text}");
-        assert!(!text.contains('\r'), "{text}");
-        assert!(!text.contains('\u{1b}'), "{text}");
-        // The forged verdict must not reach the start of a line, where a
-        // reader — or a pipeline matching on the transcript — would take it
-        // for this run's own.
+        for text in [verbose, summary].map(|b| String::from_utf8(b).unwrap()) {
+            assert!(text.contains("\\n"), "{text}");
+            assert!(text.contains("\\r"), "{text}");
+            assert!(text.contains("\\u{1b}"), "{text}");
+            assert!(!text.contains('\r'), "{text}");
+            assert!(!text.contains('\u{1b}'), "{text}");
+            // The forged verdict must not reach the start of a line, where a
+            // reader — or a pipeline matching on the transcript — would take
+            // it for this run's own.
+            assert!(
+                !text.lines().any(|l| l.starts_with("PASS")),
+                "a hostile value produced a line that reads as a verdict:\n{text}"
+            );
+        }
+    }
+
+    /// The summary is bounded per value: one oversized value cannot push the
+    /// verdict off screen, and the cut is visible.
+    #[test]
+    fn summary_values_are_bounded_and_wrapped_lines_stay_indented() {
+        use crate::outcome::{Assessment, Category, Diagnostic, Trust, Verdict};
+
+        let huge = format!("start {}", "word ".repeat(2000));
+        let assessment = Assessment::incomplete(
+            Verdict::ResourceFailed,
+            Trust::acquired_key_set(),
+            Diagnostic::error("Huge", Category::Binding, huge.clone(), "Fix it."),
+            Vec::new(),
+        );
+        let mut bytes = Vec::new();
+        super::summary(&mut bytes, &assessment, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.len() < super::SUMMARY_LIMIT * 2, "{text}");
+        assert!(text.contains("..."), "{text}");
+        assert!(text.starts_with("FAIL "), "{text}");
         assert!(
-            !text.contains("\nPASS statement-transparent"),
-            "a hostile value produced a line that reads as a verdict:\n{text}"
+            text.lines().skip(1).all(|l| l.starts_with("  ")),
+            "only the headline starts at column 0:\n{text}"
         );
     }
 
     #[test]
-    fn compact_resource_final_has_one_scope_no_duplicate_checks_and_keeps_distinct_warnings() {
-        use crate::cli::{self, BindingMode, Command};
+    fn resource_pass_summary_has_one_scope_and_keeps_distinct_warnings_and_limits() {
         use crate::outcome::{
-            AdapterCheck, AdapterFinding, Assessment, Category, CheckState, Diagnostic, Trust,
-            Verdict,
-        };
-        let args: Vec<_> = [
-            "verify",
-            "--statement",
-            "statement.cose",
-            "--policy",
-            "policy.json",
-            "--online",
-            "--adapter",
-            "azure-confidential-ledger",
-            "--binding-mode",
-            "live-evidence",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-        let Command::Verify(mut args) = cli::parse(&args).unwrap() else {
-            panic!("verify")
+            AdapterCheck, Assessment, Category, CheckState, Diagnostic, Trust, Verdict,
         };
         let warning = Diagnostic::warning(
             "DistinctWarning",
@@ -1549,26 +1778,14 @@ mod tests {
             Vec::new(),
         );
         assessment.primary = None;
+        assessment.checks.adapter_required = vec!["ledger-identity-binding".into()];
         assessment.checks.adapter.push(AdapterCheck {
             name: "ledger-identity-binding".into(),
             label: "Test binding".into(),
             state: CheckState::Pass,
-            detail: "full-measurement-must-not-repeat".into(),
+            detail: "bound".into(),
         });
-        assessment.adapter_findings.push(AdapterFinding {
-            check: "cce-policy-host-data".into(),
-            subject: "long-node-id".into(),
-            state: CheckState::Pass,
-            detail: "full-measurement-must-not-repeat".into(),
-            expected: None,
-            observed: None,
-        });
-        for name in [
-            "freshness",
-            "connection-binding",
-            "freshness",
-            "future-excluded-check",
-        ] {
+        for name in ["freshness", "connection-binding", "future-excluded-check"] {
             assessment.checks.adapter.push(AdapterCheck {
                 name: name.into(),
                 label: name.into(),
@@ -1579,99 +1796,48 @@ mod tests {
         assessment.diagnostics.push(Diagnostic::warning(
             "ResourceAppraisalScoped",
             Category::Binding,
-            "full scope with long-node-id",
+            "offline evidence appraisal of 1 node(s) [long-node-id]; not an observation \
+             of the live ledger",
             "Interpret within this scope.",
         ));
-        for (mode, provenance) in [
-            (
-                BindingMode::LiveEvidence,
-                "Evidence from the authenticated target during this run",
-            ),
-            (
-                BindingMode::SavedEvidence,
-                "bundle origin and service anchor are collector-asserted",
-            ),
-        ] {
-            args.binding_mode = mode;
-            let mut bytes = Vec::new();
-            let mut progress = crate::progress::Text::compact(
-                &mut bytes,
-                false,
-                vec![(
-                    crate::progress::Stage::Adapter,
-                    "Appraise node evidence".into(),
-                )],
-            );
-            for check in &assessment.checks.adapter {
-                crate::progress::Sink::emit(
-                    &mut progress,
-                    crate::adapters::check_event(
-                        args.adapter.unwrap(),
-                        check,
-                        check.detail.clone(),
-                        &assessment.adapter_findings,
-                    ),
-                );
-            }
-            progress.finish().unwrap();
-            super::compact(&mut bytes, &assessment, &args, false).unwrap();
-            let text = String::from_utf8(bytes).unwrap();
-            assert!(text.contains("\nPASS resource-transparent\n"));
-            assert_eq!(text.matches("Scope:").count(), 1);
-            assert!(text.contains(provenance), "{text}");
-            assert!(
-                text.contains("assessed snapshot only") || text.contains("Assessed snapshot only")
-            );
-            assert!(text.contains("NOTICE DistinctWarning do not hide this\\nwarning"));
-            assert!(!text.contains("full-measurement") && !text.contains("long-node-id"));
-            assert!(!text.contains("Test binding:"));
-            assert!(
-                !text.contains("Artifact binding was not requested"),
-                "{text}"
-            );
-            assert!(!text.contains("No independent publisher authorization"));
-            assert!(!text.contains("Limitations:\n"), "{text}");
-            assert!(
-                text.contains("Limitations are shown with --verbose."),
-                "{text}"
-            );
-            for message in [
-                "Report freshness was not established.",
-                "Binding to the serving connection was not established.",
-            ] {
-                assert!(!text.contains(message), "{text}");
-            }
-            assert!(!text.contains("CANNOT EVALUATE freshness"), "{text}");
-            assert!(
-                !text.contains("CANNOT EVALUATE connection-binding"),
-                "{text}"
-            );
-            assert!(
-                text.contains(
-                    "CANNOT EVALUATE future-excluded-check full detail for future-excluded-check"
-                ),
-                "{text}"
-            );
-        }
         let mut bytes = Vec::new();
-        super::verify(&mut bytes, &assessment, false, false).unwrap();
+        super::summary(&mut bytes, &assessment, false).unwrap();
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.contains("Test binding:"));
+        assert!(text.starts_with("PASS "), "{text}");
+        assert_eq!(text.matches("Scope").count(), 1, "{text}");
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            text.contains("full-measurement-must-not-repeat"),
-            "the standalone report remains complete without a transcript"
+            flat.contains("not an observation of the live ledger"),
+            "{text}"
         );
-        assert!(text.contains("full detail for freshness"));
-        assert!(text.contains("full detail for connection-binding"));
+        assert!(
+            text.contains("Note        do not hide this\\nwarning"),
+            "{text}"
+        );
+        // Checks outside the claim that did not pass are named, never dropped.
+        for name in ["freshness", "connection-binding", "future-excluded-check"] {
+            assert!(text.contains(name), "{name} hidden:\n{text}");
+        }
+        assert!(!text.contains("x freshness"), "{text}");
+        assert!(text.contains("Not proven"), "{text}");
+        assert!(!text.contains("Next"), "a pass has no next step:\n{text}");
+
+        // Once the claim's own check does not pass, every unfinished check is
+        // part of the reason and is printed as a failure item.
+        assessment.verdict = Verdict::CannotEvaluate;
+        assessment.checks.adapter[0].state = CheckState::CannotEvaluate;
+        let mut bytes = Vec::new();
+        super::summary(&mut bytes, &assessment, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("CANNOT EVALUATE "), "{text}");
+        assert!(!text.contains("PASS"), "{text}");
+        assert!(!text.contains("Scope"), "{text}");
+        assert!(text.contains("x freshness: CANNOT EVALUATE"), "{text}");
 
         let mut bytes = Vec::new();
         super::verify(&mut bytes, &assessment, true, false).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.contains("  Limitations\n"), "{text}");
-        assert!(
-            text.contains("No independent publisher authorization"),
-            "{text}"
-        );
         assert!(
             text.contains("Receipt-key freshness is not established"),
             "{text}"
@@ -1715,14 +1881,11 @@ mod tests {
     }
 
     #[test]
-    fn verdict_color_is_limited_to_the_verdict_line() {
+    fn verdict_color_is_limited_to_the_verdict_word() {
+        assert_eq!(styled_banner("PASS", true, false), "PASS");
         assert_eq!(
-            styled_verdict("PASS", "statement-transparent", false),
-            "PASS statement-transparent"
-        );
-        assert_eq!(
-            styled_verdict("STOP", "untrusted", true),
-            "\u{1b}[1;31mSTOP untrusted\u{1b}[0m"
+            styled_banner("FAIL", false, true),
+            "\u{1b}[1;31mFAIL\u{1b}[0m"
         );
     }
 }
@@ -1771,21 +1934,7 @@ mod service_configuration_tests {
         if verbose {
             super::verify(&mut bytes, a, true, false).unwrap();
         } else {
-            let argv: Vec<String> = [
-                "verify",
-                "--statement",
-                "s.cose",
-                "--policy",
-                "p.json",
-                "--online",
-            ]
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-            let crate::cli::Command::Verify(args) = crate::cli::parse(&argv).unwrap() else {
-                panic!("verify")
-            };
-            super::compact(&mut bytes, a, &args, false).unwrap();
+            super::summary(&mut bytes, a, false).unwrap();
         }
         String::from_utf8(bytes).unwrap()
     }
@@ -1872,11 +2021,7 @@ mod service_configuration_tests {
         a.acquisition = None;
         assert!(!render(&a, true).contains("Service configuration"));
         let compact = render(&a, false);
-        assert!(
-            compact.contains("Limitations are shown with --verbose."),
-            "{compact}"
-        );
-        assert!(!compact.contains("service configuration"), "{compact}");
+        assert!(!compact.contains("ervice configuration"), "{compact}");
     }
 
     /// Compact output points to the section and prints none of it: no policy
@@ -1887,7 +2032,7 @@ mod service_configuration_tests {
         let text = render(&with(vec![retrieved("ledger.example", body)]), false);
 
         assert!(
-            text.contains("Limitations and the service configuration are shown with --verbose."),
+            text.contains("Service configuration is shown with --verbose."),
             "{text}"
         );
         assert!(!text.contains("Service configuration ("), "{text}");

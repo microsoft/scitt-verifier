@@ -1,0 +1,15 @@
+CANNOT EVALUATE  Could not reach a decision; this is not a pass  (cannot-evaluate, exit 3)
+  Signed      PS256, CN=example-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      example/ledger-policy-gate v1: 4/4 requirements met
+  x Ledger identity/key binding, SNP and UVM validation, CCE policy / HOST_DATA,
+    Enumerated-node coverage, Freshness, Connection binding: CANNOT EVALUATE:
+    the statement's execution policy could not be read: the statement declares
+    its payload to be 'application/cose', not JSON, so it has no claims to
+    address
+  Next        Read the per-check detail above. A check this build cannot perform
+              is a limitation of the tool, not evidence about the service.
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  certificate revocation
+(exit 3)

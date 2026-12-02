@@ -1,0 +1,61 @@
+FAIL  Resource evidence does not meet the statement's requirements  (resource-failed, exit 2)
+  Signed      ES256, CN=example-envelope-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      corpus/image-reproduction v1: 4/4 requirements met
+  SNP report authentication          certificate[0]: SNP report signature and
+                                     AMD collateral authenticated; this is not
+                                     guest execution or platform policy
+                                     appraisal; certificate[3]: SNP report
+                                     signature and AMD collateral authenticated;
+                                     this is not guest execution or platform
+                                     policy appraisal
+  MAA evidence certificate coverage  certificate[0]: certificate report evidence
+                                     was appraised; this does not authenticate
+                                     its signing key or service association;
+                                     certificate[3]: certificate report evidence
+                                     was appraised; this does not authenticate
+                                     its signing key or service association
+  x CCE policy HOST_DATA: FAIL: certificate[0]: compared authenticated HOST_DATA
+    to SHA256 of the exact decoded security-policy-base64 bytes supplied by the
+    caller; certificate[3]: compared authenticated HOST_DATA to SHA256 of the
+    exact decoded security-policy-base64 bytes supplied by the caller
+  Note        MAA service signing-key, endpoint and connection identity are not
+              established; KID and public-key binding are not checked
+  Note        Evidence freshness is not checked
+  Note        UVM endorsements are not interpreted or checked; guest execution
+              and security-policy enforcement are not validated
+  Note        No relying-party platform acceptance policy, minimum TCB floor,
+              debug restriction or guest SVN minimum is evaluated; SNP
+              authenticity and VCEK/report TCB consistency do not establish such
+              a policy
+  Note        Certificate validity time and revocation are not checked
+  Note        Certificates without MAA evidence extensions are excluded from the
+              report-evidence scope, not treated as attested signing keys
+  Note        The certificate response, evidence-container association and
+              service/build metadata have unsigned scope; reports can be copied
+              between containers, and no binding to a live MAA service is
+              established
+  Note        certificate[1]: no MAA evidence extensions; excluded from
+              report-evidence scope
+  Note        certificate[2]: no MAA evidence extensions; excluded from
+              report-evidence scope
+  Note        MAA certificate evidence target: attestation.example; selected
+              from policy target.host. The target is acquisition metadata, not
+              authenticated report identity.
+  Note        The /certs service-version metadata observation was
+              "metadata-not-an-acceptance-requirement"; it was not compared with
+              the statement and does not affect acceptance.
+  Note        Saved maa-evidence.json metadata is unsigned and
+              collector-asserted; targetHost and serviceVersion do not
+              authenticate bundle origin or freshness.
+  Next        The appraised evidence does not satisfy this requirement.
+              Investigate the adapter finding before relying on the resource.
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  which MAA service or key served the reports, report freshness
+              (reports may be replayed), MAA certificate validity and
+              revocation, MAA service version, guest enforcement and UVM
+              endorsement, platform TCB and SVN policy, certificates without MAA
+              evidence, saved bundle metadata (unsigned), certificate
+              revocation, further MAA appraisal limits (see --verbose)
+(exit 2)

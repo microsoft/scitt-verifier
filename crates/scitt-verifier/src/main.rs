@@ -194,22 +194,29 @@ fn run_verify(args: &VerifyArgs, out: &mut impl std::io::Write, color: bool) -> 
 
     let mut progress_failure = None;
     let assessment = match args.format {
-        Format::Text => {
-            let mut progress = if args.verbose {
-                progress::Text::new(out, color)
-            } else {
-                progress::Text::compact(out, color, progress_plan(args))
-            };
+        Format::Text if args.verbose => {
+            let mut progress = progress::Text::new(out, color);
             let assessment = evaluate(args, now, &mut progress);
-            if args.verbose {
-                emit_assessment_summary(&assessment, &mut progress);
-            }
+            emit_assessment_summary(&assessment, &mut progress);
             if let Err(e) = progress.finish() {
                 progress_failure = Some(e.to_string());
             }
             assessment
         }
-        Format::Json => {
+        // Narration is for a person watching a terminal. Anywhere else (a CI
+        // log, a pipe, a test) it would be read as part of the result, so only
+        // the summary is printed.
+        Format::Text if std::io::stderr().is_terminal() => {
+            let stderr = std::io::stderr();
+            let mut stderr = stderr.lock();
+            let mut progress = progress::Transient::new(&mut stderr, progress_plan(args));
+            let assessment = evaluate(args, now, &mut progress);
+            if let Err(e) = progress.finish() {
+                progress_failure = Some(e.to_string());
+            }
+            assessment
+        }
+        Format::Text | Format::Json => {
             let mut progress = progress::Noop;
             evaluate(args, now, &mut progress)
         }
@@ -593,20 +600,13 @@ fn evaluate_with(
         .unwrap_or_default();
     let decision = policy.evaluate_statement_with_external_roots(&facts, now, &root_sources);
     for result in &decision.results {
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Policy,
-                result.name.clone(),
-                None,
-                assertion_progress_state(result.outcome),
-                result.detail.clone(),
-            )
-            .brief(if result.name == "issuer" {
-                "Receipt issuer is allowed".to_string()
-            } else {
-                format!("{} satisfied", result.name)
-            }),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::Policy,
+            result.name.clone(),
+            None,
+            assertion_progress_state(result.outcome),
+            result.detail.clone(),
+        ));
     }
     progress.emit(progress::Event::stage(
         progress::Stage::Policy,
@@ -651,12 +651,7 @@ fn evaluate_with(
             // appraisal failed and had to scroll to the verdict to learn
             // why it had not run.
             for (check, detail) in result.checks.iter().zip(collapsed_details(&result.checks)) {
-                progress.emit(adapters::check_event(
-                    adapter,
-                    check,
-                    detail,
-                    &result.findings,
-                ));
+                progress.emit(adapters::check_event(check, detail));
             }
         }
         resource
@@ -1145,34 +1140,28 @@ struct AcquisitionProgress<'a> {
 
 impl scitt_network::Observer for AcquisitionProgress<'_> {
     fn started(&mut self, issuer: &str) {
-        self.progress.emit(
-            progress::Event::finding(
-                progress::Stage::ReceiptKeys,
-                "acquisition",
-                Some(issuer.to_string()),
-                progress::State::Started,
-                "resolving service identity and fetching the key set",
-            )
-            .detail(),
-        );
+        self.progress.emit(progress::Event::finding(
+            progress::Stage::ReceiptKeys,
+            "acquisition",
+            Some(issuer.to_string()),
+            progress::State::Started,
+            "resolving service identity and fetching the key set",
+        ));
     }
 
     fn finished(&mut self, issuer: &str, outcome: &scitt_network::Outcome) {
         match outcome {
-            Ok(acquired) => self.progress.emit(
-                progress::Event::finding(
-                    progress::Stage::ReceiptKeys,
-                    "acquisition",
-                    Some(issuer.to_string()),
-                    progress::State::Done,
-                    format!(
-                        "{} key set acquired at UTC {}",
-                        acquired.provenance.provider,
-                        display::timestamp(acquired.provenance.acquired_at)
-                    ),
-                )
-                .brief("Keys acquired through identity-service-backed TLS"),
-            ),
+            Ok(acquired) => self.progress.emit(progress::Event::finding(
+                progress::Stage::ReceiptKeys,
+                "acquisition",
+                Some(issuer.to_string()),
+                progress::State::Done,
+                format!(
+                    "{} key set acquired at UTC {}",
+                    acquired.provenance.provider,
+                    display::timestamp(acquired.provenance.acquired_at)
+                ),
+            )),
             Err(failed) => self.progress.emit(progress::Event::finding(
                 progress::Stage::ReceiptKeys,
                 "acquisition",
@@ -1271,7 +1260,7 @@ fn observe_configurations(
             Outcome::NotAttempted(_) => None,
         };
         if let Some(event) = event {
-            progress.emit(event.detail());
+            progress.emit(event);
         }
         observations.push(observation);
     }
@@ -1526,7 +1515,7 @@ fn emit(
                 "OutputNotWritten",
                 Category::Input,
                 format!("the progress transcript could not be written: {e}"),
-                "Check the destination of standard output, then re-run.",
+                "Check the destination of standard output and standard error, then re-run.",
             ),
         );
     }
@@ -1594,7 +1583,7 @@ fn emit(
             if args.verbose {
                 report::verify(out, &assessment, true, color)
             } else {
-                report::compact(out, &assessment, args, color)
+                report::summary(out, &assessment, color)
             }
         }
     }
@@ -1677,71 +1666,48 @@ fn emit_statement_progress(facts: &StatementFacts, progress: &mut dyn progress::
         .alg
         .map(scitt_receipt::labels::alg::name)
         .unwrap_or_else(|| "(algorithm unavailable)".into());
-    progress.emit(
-        progress::Event::finding(
-            progress::Stage::Statement,
-            "statement-signature",
-            facts
-                .leaf_subject
-                .as_ref()
-                .map(|value| format!("signing certificate subject: {value}")),
-            progress_state(signature_state(facts)),
-            format!(
-                "{algorithm}; {} signed bytes; claim digest {}",
-                facts.signed_statement_len, facts.claim_digest
-            ),
-        )
-        .brief(match facts.signature_valid {
-            Some(true) => match &facts.chain_outcome {
-                Some(ChainOutcome::Valid(details)) if details.anchored_externally => {
-                    "Signature valid; chain anchored to supplied trust roots"
-                }
-                Some(ChainOutcome::Valid(_)) => {
-                    "Signature valid; chain consistent with its embedded root"
-                }
-                _ => "Signature valid; signing certificate chain not established",
-            },
-            _ => "Statement signature not established",
-        }),
-    );
+    progress.emit(progress::Event::finding(
+        progress::Stage::Statement,
+        "statement-signature",
+        facts
+            .leaf_subject
+            .as_ref()
+            .map(|value| format!("signing certificate subject: {value}")),
+        progress_state(signature_state(facts)),
+        format!(
+            "{algorithm}; {} signed bytes; claim digest {}",
+            facts.signed_statement_len, facts.claim_digest
+        ),
+    ));
     if let Some(issuer) = &facts.cwt.iss {
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "statement-issuer",
-                None,
-                progress::State::Done,
-                format!("statement issuer: {issuer}"),
-            )
-            .detail(),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "statement-issuer",
+            None,
+            progress::State::Done,
+            format!("statement issuer: {issuer}"),
+        ));
     }
     if let Some(subject) = &facts.cwt.sub {
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "statement-subject",
-                None,
-                progress::State::Done,
-                format!("statement subject: {subject}"),
-            )
-            .detail(),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "statement-subject",
+            None,
+            progress::State::Done,
+            format!("statement subject: {subject}"),
+        ));
     }
 }
 
 fn emit_receipt_progress(facts: &StatementFacts, progress: &mut dyn progress::Sink) {
     if facts.receipts_present == 0 {
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "receipt-inclusion",
-                None,
-                progress::State::CannotEvaluate,
-                "the statement contains no receipt",
-            )
-            .detail(),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "receipt-inclusion",
+            None,
+            progress::State::CannotEvaluate,
+            "the statement contains no receipt",
+        ));
     }
 
     for receipt in &facts.receipts {
@@ -1754,50 +1720,41 @@ fn emit_receipt_progress(facts: &StatementFacts, progress: &mut dyn progress::Si
             // of the statement; it leaves inclusion unevaluated.
             progress::State::CannotEvaluate
         };
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "receipt-identity",
-                Some(subject.clone()),
-                progress::State::Done,
-                format!(
-                    "receipt issuer {}",
-                    receipt.issuer.as_deref().unwrap_or("(unavailable)")
-                ),
-            )
-            .detail(),
-        );
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "receipt-key",
-                Some(subject.clone()),
-                key_lookup_progress_state(receipt.key_lookup.as_ref()),
-                format!(
-                    "key lookup {}; receipt key id {}",
-                    key_lookup_word(receipt.key_lookup.as_ref()),
-                    receipt.kid.as_deref().unwrap_or("(unavailable)")
-                ),
-            )
-            .detail(),
-        );
-        progress.emit(
-            progress::Event::finding(
-                progress::Stage::Statement,
-                "registration-time",
-                Some(subject.clone()),
-                if receipt.registered_at.is_some() {
-                    progress::State::Done
-                } else {
-                    progress::State::CannotEvaluate
-                },
-                format!(
-                    "registered at UTC {}",
-                    display::optional_timestamp(receipt.registered_at)
-                ),
-            )
-            .detail(),
-        );
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "receipt-identity",
+            Some(subject.clone()),
+            progress::State::Done,
+            format!(
+                "receipt issuer {}",
+                receipt.issuer.as_deref().unwrap_or("(unavailable)")
+            ),
+        ));
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "receipt-key",
+            Some(subject.clone()),
+            key_lookup_progress_state(receipt.key_lookup.as_ref()),
+            format!(
+                "key lookup {}; receipt key id {}",
+                key_lookup_word(receipt.key_lookup.as_ref()),
+                receipt.kid.as_deref().unwrap_or("(unavailable)")
+            ),
+        ));
+        progress.emit(progress::Event::finding(
+            progress::Stage::Statement,
+            "registration-time",
+            Some(subject.clone()),
+            if receipt.registered_at.is_some() {
+                progress::State::Done
+            } else {
+                progress::State::CannotEvaluate
+            },
+            format!(
+                "registered at UTC {}",
+                display::optional_timestamp(receipt.registered_at)
+            ),
+        ));
         let mut detail = format!(
             "root signature {}; statement binding {}",
             check_word(receipt.root_signature_valid),
@@ -1807,21 +1764,13 @@ fn emit_receipt_progress(facts: &StatementFacts, progress: &mut dyn progress::Si
             detail.push_str("; ");
             detail.push_str(&receipt.problems.join("; "));
         }
-        let event = progress::Event::finding(
+        progress.emit(progress::Event::finding(
             progress::Stage::Statement,
             "receipt-inclusion",
             Some(subject),
             state,
             detail,
-        );
-        progress.emit(if receipt.problems.is_empty() {
-            event.brief(format!(
-                "Receipt #{}: statement inclusion verified",
-                receipt.index + 1
-            ))
-        } else {
-            event
-        });
+        ));
     }
 
     // Some receipt blobs fail before ReceiptFacts can be constructed. Keep
