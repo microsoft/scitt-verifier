@@ -207,19 +207,26 @@ pub fn summary(out: &mut impl Write, a: &Assessment, color: bool) -> io::Result<
     }
 
     let adapter = adapter_summary(out, a)?;
-    // The scope is what bounds a resource pass, so it is printed whole: a
-    // shortened scope could drop the qualifier that keeps it honest.
+    // What a resource pass establishes is printed whole: a shortened sentence
+    // could drop the qualifier that keeps it honest. Only on a pass, because
+    // on anything else nothing was established.
     if a.verdict == Verdict::ResourceTransparent {
-        if let Some(scope) = a
+        let proves = a
+            .adapter_summary
+            .as_ref()
+            .map(|s| s.proves.as_str())
+            .filter(|p| !p.is_empty());
+        let scope = a
             .diagnostics
             .iter()
             .find(|d| d.code == "ResourceAppraisalScoped")
-        {
-            let scope = scope
-                .message
-                .strip_prefix("this result is scoped: ")
-                .unwrap_or(&scope.message);
-            field(out, "Scope", &safe(scope))?;
+            .map(|d| {
+                d.message
+                    .strip_prefix("this result is scoped: ")
+                    .unwrap_or(&d.message)
+            });
+        if let Some(text) = proves.or(scope) {
+            field(out, "Proves", &safe(text))?;
         }
     }
 
@@ -315,10 +322,18 @@ fn adapter_summary(out: &mut impl Write, a: &Assessment) -> io::Result<AdapterSh
     if checks.is_empty() {
         return Ok(shown);
     }
+    let layout = a.adapter_summary.clone().unwrap_or_default();
+
+    if let Some(evidence) = &layout.evidence {
+        field(out, "Evidence", &short(evidence))?;
+    }
+
+    let column = |name: &str| layout.columns.iter().any(|(c, _)| *c == name);
+    let tabled = findings_table(out, a, &layout)?;
 
     let passed: Vec<_> = checks
         .iter()
-        .filter(|c| c.state == CheckState::Pass)
+        .filter(|c| c.state == CheckState::Pass && !(tabled && column(&c.name)))
         .collect();
     let width = passed
         .iter()
@@ -340,7 +355,7 @@ fn adapter_summary(out: &mut impl Write, a: &Assessment) -> io::Result<AdapterSh
     // than deciding it, so on a pass it is a limit, not a failure. A failed
     // check is always a failure, and on a non-pass every unfinished check is
     // part of the reason.
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut groups: Vec<(String, Vec<&crate::outcome::AdapterCheck>)> = Vec::new();
     for check in checks.iter().filter(|c| c.state != CheckState::Pass) {
         let required = a.checks.adapter_required.contains(&check.name);
         if check.state != CheckState::Fail && !required && a.verdict.is_pass() {
@@ -350,16 +365,165 @@ fn adapter_summary(out: &mut impl Write, a: &Assessment) -> io::Result<AdapterSh
         shown.details.push(check.detail.clone());
         let detail = with_state(check.state, short(&check.detail));
         match groups.iter_mut().find(|(d, _)| *d == detail) {
-            Some((_, labels)) => labels.push(short(&check.label)),
-            None => groups.push((detail, vec![short(&check.label)])),
+            Some((_, group)) => group.push(check),
+            None => groups.push((detail, vec![check])),
         }
     }
-    for (detail, labels) in groups {
-        item(out, "x", &format!("{}: {detail}", labels.join(", ")))?;
+    for (detail, group) in groups {
+        let labels: Vec<_> = group.iter().map(|c| short(&c.label)).collect();
+        let mut line = format!("{}: {detail}", labels.join(", "));
+        let mut remedies: Vec<&str> = Vec::new();
+        for check in &group {
+            for (_, remedy) in layout.remedies.iter().filter(|(c, _)| *c == check.name) {
+                if !remedies.contains(remedy) {
+                    remedies.push(remedy);
+                }
+            }
+        }
+        for remedy in remedies {
+            line.push_str(&format!(" -> {remedy}"));
+        }
+        item(out, "x", &line)?;
+        for check in &group {
+            compared_values(out, a, &check.name)?;
+        }
         shown.failure_items = true;
     }
 
     Ok(shown)
+}
+
+/// The longest subject the findings table prints before shortening it.
+const SUBJECT_WIDTH: usize = 24;
+
+/// One row per subject, one column per check the adapter laid out, when the
+/// findings cover more than one subject. Returns whether it printed.
+///
+/// Every cell is a state or an escaped subject, so an untrusted subject can
+/// neither break a line nor shift a column: widths are measured after
+/// escaping.
+fn findings_table(
+    out: &mut impl Write,
+    a: &Assessment,
+    layout: &crate::outcome::AdapterSummary,
+) -> io::Result<bool> {
+    let columns: Vec<_> = layout
+        .columns
+        .iter()
+        .filter(|(name, _)| a.checks.adapter.iter().any(|c| c.name == *name))
+        .collect();
+    let mut subjects: Vec<&str> = Vec::new();
+    for f in &a.adapter_findings {
+        if columns.iter().any(|(name, _)| *name == f.check) && !subjects.contains(&&*f.subject) {
+            subjects.push(&f.subject);
+        }
+    }
+    if columns.is_empty() || subjects.len() < 2 {
+        return Ok(false);
+    }
+
+    let full: Vec<String> = subjects.iter().map(|s| short(s)).collect();
+    // Both ends are kept: generated subjects tend to differ at the end
+    // (`...node-1`, `...node-2`) as often as at the start.
+    // Cut before escaping, so the bound on the escaped value cannot eat the
+    // end, and escape each part, so the cut cannot split an escape.
+    let shortened: Vec<String> = subjects
+        .iter()
+        .map(|s| {
+            let chars: Vec<char> = s.chars().collect();
+            if chars.len() > SUBJECT_WIDTH {
+                let tail = (SUBJECT_WIDTH - 3) / 2;
+                let head = SUBJECT_WIDTH - 3 - tail;
+                format!(
+                    "{}...{}",
+                    short(&chars[..head].iter().collect::<String>()),
+                    short(&chars[chars.len() - tail..].iter().collect::<String>())
+                )
+            } else {
+                short(s)
+            }
+        })
+        .collect();
+    // Two subjects that shorten to the same text would read as one, so the
+    // table then prints them in full.
+    let distinct = shortened
+        .iter()
+        .enumerate()
+        .all(|(i, s)| !shortened[..i].contains(s));
+    let names = if distinct { shortened } else { full };
+
+    let mut widths = vec![names
+        .iter()
+        .map(|n| n.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(layout.subject.len())];
+    for (_, heading) in &columns {
+        widths.push(heading.len().max("CANNOT EVAL".len()));
+    }
+    let row = |cells: Vec<&str>| {
+        let mut line = String::from(" ");
+        for (cell, width) in cells.iter().zip(&widths) {
+            line.push_str(&format!(" {cell:<width$} "));
+        }
+        line.trim_end().to_string()
+    };
+
+    let mut heading = vec![layout.subject];
+    heading.extend(columns.iter().map(|(_, h)| *h));
+    writeln!(out, "{}", row(heading))?;
+    for (subject, name) in subjects.iter().zip(&names) {
+        let mut cells = vec![name.as_str()];
+        for (check, _) in &columns {
+            let state = a
+                .adapter_findings
+                .iter()
+                .find(|f| f.check == *check && f.subject == *subject)
+                .map(|f| f.state);
+            cells.push(match state {
+                Some(CheckState::Pass) => "PASS",
+                Some(CheckState::Fail) => "FAIL",
+                Some(_) => "CANNOT EVAL",
+                None => "-",
+            });
+        }
+        writeln!(out, "{}", row(cells))?;
+    }
+    Ok(true)
+}
+
+/// What a check that did not pass compared, for the subjects where it did not
+/// pass: the expected value once when every subject shares it, and the
+/// observed value once or per subject.
+fn compared_values(out: &mut impl Write, a: &Assessment, check: &str) -> io::Result<()> {
+    let findings: Vec<_> = a
+        .adapter_findings
+        .iter()
+        .filter(|f| f.check == check && f.state != CheckState::Pass)
+        .collect();
+    let expected: Vec<_> = findings
+        .iter()
+        .filter_map(|f| f.expected.as_deref().map(|v| (f.subject.as_str(), v)))
+        .collect();
+    let observed: Vec<_> = findings
+        .iter()
+        .filter_map(|f| f.observed.as_deref().map(|v| (f.subject.as_str(), v)))
+        .collect();
+    for (label, values) in [("expected", expected), ("observed", observed)] {
+        let Some((_, first)) = values.first() else {
+            continue;
+        };
+        let lead = format!("    {label}  ");
+        if values.iter().all(|(_, v)| v == first) {
+            wrap(out, &lead, lead.len(), &short(first))?;
+        } else {
+            for (subject, value) in &values {
+                let line = format!("{}: {}", short(subject), short(value));
+                wrap(out, &lead, lead.len(), &line)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a diagnostic's content is already on screen in another line.
@@ -1804,7 +1968,7 @@ mod tests {
         super::summary(&mut bytes, &assessment, false).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("PASS "), "{text}");
-        assert_eq!(text.matches("Scope").count(), 1, "{text}");
+        assert_eq!(text.matches("Proves").count(), 1, "{text}");
         let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
             flat.contains("not an observation of the live ledger"),
@@ -1831,7 +1995,7 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert!(text.starts_with("CANNOT EVALUATE "), "{text}");
         assert!(!text.contains("PASS"), "{text}");
-        assert!(!text.contains("Scope"), "{text}");
+        assert!(!text.contains("Proves"), "{text}");
         assert!(text.contains("x freshness: CANNOT EVALUATE"), "{text}");
 
         let mut bytes = Vec::new();
@@ -1842,6 +2006,158 @@ mod tests {
             text.contains("Receipt-key freshness is not established"),
             "{text}"
         );
+    }
+
+    fn ledger_assessment(verdict: crate::outcome::Verdict) -> crate::outcome::Assessment {
+        use crate::outcome::{
+            AdapterCheck, AdapterFinding, AdapterSummary, Assessment, Category, CheckState,
+            Diagnostic, Trust,
+        };
+        let mut a = Assessment::incomplete(
+            verdict,
+            Trust::acquired_key_set(),
+            Diagnostic::warning("Placeholder", Category::Trust, "cleared", "None."),
+            Vec::new(),
+        );
+        a.primary = None;
+        a.diagnostics.clear();
+        let columns = [
+            ("ledger-identity-binding", "Service key"),
+            ("snp-uvm-validation", "SNP / UVM"),
+            ("cce-policy-host-data", "Policy match"),
+            ("node-coverage", "Coverage"),
+        ];
+        for (name, _) in columns {
+            a.checks.adapter_required.push(name.into());
+            a.checks.adapter.push(AdapterCheck {
+                name: name.into(),
+                label: name.into(),
+                state: CheckState::Pass,
+                detail: format!("{name} detail"),
+            });
+            for node in ["node-a", "node-b", "node-c"] {
+                a.adapter_findings.push(AdapterFinding {
+                    check: name.into(),
+                    subject: node.into(),
+                    state: CheckState::Pass,
+                    detail: "ok".into(),
+                    expected: Some("aaaa".into()),
+                    observed: Some("aaaa".into()),
+                });
+            }
+        }
+        a.adapter_summary = Some(AdapterSummary {
+            proves: "every node in the saved recording of example.ledger runs the policy; \
+                     not an observation of the live ledger"
+                .into(),
+            evidence: Some(
+                "saved bundle recorded from example.ledger at 2027-01-15T08:00:00Z \
+                 (collector-asserted), 3 node(s)"
+                    .into(),
+            ),
+            subject: "Node",
+            columns: columns.to_vec(),
+            remedies: vec![("cce-policy-host-data", "redeploy the nodes with the policy")],
+        });
+        a
+    }
+
+    /// The saved-evidence ledger pass, which needs a ledger bundle no fixture
+    /// provides: one row per node, the evidence's provenance, and what the
+    /// pass proves, with no per-check prose repeated beside the table.
+    #[test]
+    fn a_ledger_pass_renders_one_row_per_node() {
+        let a = ledger_assessment(crate::outcome::Verdict::ResourceTransparent);
+        let mut bytes = Vec::new();
+        super::summary(&mut bytes, &a, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert_eq!(
+            text,
+            "PASS  Statement meets policy and the resource evidence passed its scoped checks  \
+             (resource-transparent, exit 0)\n\
+             \x20 Evidence    saved bundle recorded from example.ledger at 2027-01-15T08:00:00Z\n\
+             \x20             (collector-asserted), 3 node(s)\n\
+             \x20 Node    Service key  SNP / UVM    Policy match  Coverage\n\
+             \x20 node-a  PASS         PASS         PASS          PASS\n\
+             \x20 node-b  PASS         PASS         PASS          PASS\n\
+             \x20 node-c  PASS         PASS         PASS          PASS\n\
+             \x20 Proves      every node in the saved recording of example.ledger runs the\n\
+             \x20             policy; not an observation of the live ledger\n"
+        );
+    }
+
+    /// A failing node is a FAIL cell, the failing check is an item carrying
+    /// its remedy, and the compared values are printed once when shared.
+    #[test]
+    fn a_failing_node_is_a_fail_cell_with_its_values_and_remedy() {
+        use crate::outcome::CheckState;
+        let mut a = ledger_assessment(crate::outcome::Verdict::ResourceFailed);
+        a.checks.adapter[2].state = CheckState::Fail;
+        a.checks.adapter[2].detail = "node-b runs another policy".into();
+        let finding = a
+            .adapter_findings
+            .iter_mut()
+            .find(|f| f.check == "cce-policy-host-data" && f.subject == "node-b")
+            .unwrap();
+        finding.state = CheckState::Fail;
+        finding.observed = Some("bbbb".into());
+        let mut bytes = Vec::new();
+        super::summary(&mut bytes, &a, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("FAIL "), "{text}");
+        assert!(
+            !text.contains("Proves"),
+            "a failure proves nothing:\n{text}"
+        );
+        assert!(
+            text.contains("  node-b  PASS         PASS         FAIL          PASS\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  x cce-policy-host-data: FAIL: node-b runs another policy -> redeploy the nodes\n    \
+                 with the policy\n    expected  aaaa\n    observed  bbbb\n"
+            ),
+            "{text}"
+        );
+    }
+
+    /// Subjects come from the evidence. In the table they are escaped before
+    /// widths are measured, so a hostile subject can neither start a line nor
+    /// shift the columns, and two that shorten alike are printed in full.
+    #[test]
+    fn table_subjects_are_escaped_bounded_and_aligned() {
+        let mut a = ledger_assessment(crate::outcome::Verdict::ResourceTransparent);
+        let long = "n".repeat(500);
+        let hostile = "x\nPASS forged\u{1b}[2J";
+        for f in &mut a.adapter_findings {
+            f.subject = match f.subject.as_str() {
+                "node-a" => hostile.to_string(),
+                "node-b" => format!("{long}1"),
+                _ => format!("{long}2"),
+            };
+        }
+        let mut bytes = Vec::new();
+        super::summary(&mut bytes, &a, false).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains('\u{1b}'), "{text}");
+        assert!(text.contains("x\\nPASS forged\\u{1b}[2J"), "{text}");
+        assert!(
+            !text.lines().any(|l| l.starts_with("PASS forged")),
+            "{text}"
+        );
+        // Long subjects are shortened at both ends, so two that differ only
+        // at the end still read as two.
+        assert!(text.contains("  nnnnnnnnnnn...nnnnnnnnn1  PASS"), "{text}");
+        assert!(text.contains("  nnnnnnnnnnn...nnnnnnnnn2  PASS"), "{text}");
+        assert!(text.lines().skip(1).all(|l| l.len() <= 80), "{text}");
+        let rows: Vec<_> = text
+            .lines()
+            .filter(|l| l.starts_with("  ") && l.ends_with("PASS"))
+            .collect();
+        assert_eq!(rows.len(), 3, "{text}");
+        let column = |l: &str| l.find("  PASS").unwrap();
+        assert!(rows.iter().all(|r| column(r) == column(rows[0])), "{text}");
     }
 
     /// The bracketed label is meant to be pasted into a policy `path`, so an

@@ -212,13 +212,30 @@ pub(crate) fn appraise(json: &[u8], digest: &[u8; 32]) -> Appraisal {
         } else {
             CheckState::Pass
         };
-        check.detail = findings
-            .iter()
-            .map(|f| format!("{}: {}", f.subject, f.detail))
-            .collect::<Vec<_>>()
-            .join("; ");
+        check.detail = summarise(check.state, &findings);
     }
     appraisal
+}
+
+/// One sentence for a check across its subjects.
+///
+/// The subjects in the check's own state are named with the first detail
+/// they share; every per-subject result stays in the findings. Joining each
+/// subject's sentence instead made one line per certificate repeat itself.
+fn summarise(state: CheckState, findings: &[&Finding]) -> String {
+    let worst: Vec<_> = findings.iter().filter(|f| f.state == state).collect();
+    let detail = &worst[0].detail;
+    let subjects: Vec<_> = worst
+        .iter()
+        .filter(|f| f.detail == *detail)
+        .map(|f| f.subject.as_str())
+        .collect();
+    let mut out = format!("{detail}: {}", subjects.join(", "));
+    let others = findings.len() - subjects.len();
+    if others > 0 {
+        out.push_str(&format!(" ({others} other result(s) in the findings)"));
+    }
+    out
 }
 
 fn appraise_report(
@@ -235,14 +252,22 @@ fn appraise_report(
                 "snp-validation",
                 subject,
                 CheckState::Pass,
-                "SNP report signature and AMD collateral authenticated; this is not guest execution or platform policy appraisal",
+                "SNP report signed by a VCEK that chains to AMD's root",
             );
             finding(
                 appraisal,
                 "cce-policy-host-data",
                 subject,
-                if host_data == *digest { CheckState::Pass } else { CheckState::Fail },
-                "compared authenticated HOST_DATA to SHA256 of the exact decoded security-policy-base64 bytes supplied by the caller",
+                if host_data == *digest {
+                    CheckState::Pass
+                } else {
+                    CheckState::Fail
+                },
+                if host_data == *digest {
+                    "HOST_DATA equals SHA-256 of the statement's execution policy"
+                } else {
+                    "HOST_DATA differs from SHA-256 of the statement's execution policy"
+                },
             );
             let comparison = appraisal
                 .findings
@@ -255,7 +280,7 @@ fn appraise_report(
                 "maa-certificate-coverage",
                 subject,
                 CheckState::Pass,
-                "certificate report evidence was appraised; this does not authenticate its signing key or service association",
+                "report evidence appraised",
             );
         }
     }
@@ -474,10 +499,9 @@ mod tests {
         json["keys"][0]["x5c"][0] = serde_json::json!(standard_encode(&der));
         let result = appraise_public(&serde_json::to_vec(&json).unwrap());
         all_pass(&result);
-        assert!(result
-            .notes
+        assert!(crate::LIMITATIONS
             .iter()
-            .any(|n| n.contains("identity are not established")));
+            .any(|l| l.text.contains("identity are not established")));
     }
 
     #[test]

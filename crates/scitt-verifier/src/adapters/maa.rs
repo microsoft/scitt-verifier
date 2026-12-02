@@ -1,7 +1,9 @@
 //! Azure Attestation acquisition and comparison against the accepted payload.
 
 use super::{AdapterAssessment, EvidenceSource};
-use crate::outcome::{AdapterCheck, CheckState};
+use crate::outcome::{AdapterCheck, AdapterSummary, CheckState};
+#[cfg(feature = "adapter-azure-attestation")]
+use crate::outcome::{Category, Gap};
 use crate::progress::{Event, Sink, Stage, State};
 use scitt_policy::adapters::maa::MaaPolicy;
 use scitt_receipt::Sign1;
@@ -93,11 +95,66 @@ pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
             .map(|(name, _)| (*name).into())
             .collect(),
         scope: SCOPE.into(),
-        notes: vec![
-            reason,
-            "Requested comparison only: AMD-authenticated SNP HOST_DATA against the accepted statement execution policy; service identity, guest enforcement and freshness are not established.".into(),
-        ],
+        // The limits of the comparison are already the dedicated `Maa*` gaps;
+        // repeating them here would print each one twice.
+        notes: vec![reason],
+        gaps: Vec::new(),
+        summary: summary(None),
     }
+}
+
+/// How the MAA comparison reads in the text summary: one row per certificate.
+fn summary(evidence: Option<String>) -> AdapterSummary {
+    AdapterSummary {
+        proves: "every AMD-authenticated SNP report in the evidence commits to the statement's \
+                 execution policy (HOST_DATA); not who served it, that it is fresh, or that a \
+                 guest enforces it"
+            .into(),
+        evidence,
+        subject: "Certificate",
+        columns: vec![
+            ("snp-validation", "AMD signature"),
+            ("cce-policy-host-data", "HOST_DATA"),
+            ("maa-certificate-coverage", "Coverage"),
+        ],
+        remedies: Vec::new(),
+    }
+}
+
+/// The dedicated gap that already reports each fixed limit of the MAA
+/// appraisal, by [`maa::Limitation`] id. `main::gaps` emits these for every
+/// MAA run, so a limit listed here is not reported a second time.
+#[cfg(feature = "adapter-azure-attestation")]
+const DEDICATED_GAPS: &[(&str, &str)] = &[
+    ("service-identity", "MaaSigningKeyBindingNotEstablished"),
+    ("unsigned-association", "MaaSigningKeyBindingNotEstablished"),
+    ("freshness", "MaaFreshnessNotEstablished"),
+    ("guest-enforcement", "MaaGuestEnforcementNotEstablished"),
+    ("platform-policy", "MaaPlatformPolicyNotAppraised"),
+    ("certificate-validity", "MaaCertificateValidityNotChecked"),
+    ("certificate-scope", "MaaCertificateScopeLimited"),
+];
+
+#[cfg(feature = "adapter-azure-attestation")]
+fn limitation(message: String) -> Gap {
+    Gap::new(
+        "MaaAppraisalLimitation",
+        Category::Binding,
+        message,
+        "interpret the MAA comparison only within these stated limitations",
+    )
+}
+
+/// The adapter's fixed limits that no dedicated gap covers. Empty today; a
+/// limit added to the adapter without a mapping is still reported rather
+/// than silently dropped.
+#[cfg(feature = "adapter-azure-attestation")]
+fn unmapped_limitations() -> Vec<Gap> {
+    maa::LIMITATIONS
+        .iter()
+        .filter(|l| !DEDICATED_GAPS.iter().any(|(id, _)| *id == l.id))
+        .map(|l| limitation(format!("{}.", l.text)))
+        .collect()
 }
 
 #[cfg(not(feature = "adapter-azure-attestation"))]
@@ -220,22 +277,38 @@ pub fn appraise_evidence(
         Err(e) => return not_attempted(format!("certificate evidence could not be read: {e}")),
     };
     let appraisal = maa::appraise(&certs, &digest);
-    let mut notes = appraisal.notes;
-    notes.push(format!(
+    // Every limit is reported once, as a gap. The per-run observations (which
+    // certificates were excluded, which target and version were seen) have no
+    // dedicated gap and so become `MaaAppraisalLimitation`; the saved-metadata
+    // caveat is already `MaaSavedMetadataUnsigned`.
+    let mut gaps: Vec<Gap> = appraisal.notes.into_iter().map(limitation).collect();
+    gaps.extend(unmapped_limitations());
+    gaps.push(limitation(format!(
         "MAA certificate evidence target: {host}; {}. The target is acquisition metadata, not authenticated report identity.",
         if endpoint.is_some() {
             "--maa-endpoint takes precedence over the policy target"
         } else {
             "selected from policy target.host"
         }
-    ));
-    notes.push(match &bundle.service_version {
+    )));
+    gaps.push(limitation(match &bundle.service_version {
         Some(version) => format!("The /certs service-version metadata observation was {version:?}; it was not compared with the statement and does not affect acceptance."),
         None => "No /certs service-version metadata was recorded; version metadata does not affect acceptance.".into(),
-    });
-    if saved {
-        notes.push("Saved maa-evidence.json metadata is unsigned and collector-asserted; targetHost and serviceVersion do not authenticate bundle origin or freshness.".into());
-    }
+    }));
+    let total = bundle
+        .certs
+        .get("keys")
+        .and_then(|keys| keys.as_array())
+        .map_or(0, Vec::len);
+    let appraised = appraised_subjects(&appraisal.findings);
+    let evidence = format!(
+        "{} {host}, {total} certificate(s), {appraised} with SNP report evidence",
+        if saved {
+            "saved /certs bundle (collector-asserted) for"
+        } else {
+            "live /certs from"
+        }
+    );
     AdapterAssessment {
         checks: appraisal
             .checks
@@ -264,7 +337,62 @@ pub fn appraise_evidence(
             .map(|(name, _)| (*name).into())
             .collect(),
         scope: SCOPE.into(),
-        notes,
+        notes: Vec::new(),
+        gaps,
+        summary: summary(Some(evidence)),
+    }
+}
+
+/// How many certificates carried report evidence that was appraised.
+#[cfg(feature = "adapter-azure-attestation")]
+fn appraised_subjects(findings: &[maa::Finding]) -> usize {
+    let mut seen: Vec<&str> = Vec::new();
+    for f in findings {
+        if !seen.contains(&f.subject.as_str()) {
+            seen.push(&f.subject);
+        }
+    }
+    seen.len()
+}
+
+#[cfg(all(test, feature = "adapter-azure-attestation"))]
+mod limitation_tests {
+    use super::*;
+
+    #[test]
+    fn every_fixed_limitation_is_reported_by_a_dedicated_gap() {
+        assert!(unmapped_limitations().is_empty());
+        let argv: Vec<String> = [
+            "verify",
+            "--statement",
+            "s.cose",
+            "--scitt-keys",
+            "k.cbor",
+            "--policy",
+            "p.json",
+            "--adapter",
+            "azure-attestation",
+            "--binding-mode",
+            "saved-evidence",
+            "--evidence",
+            "e",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let crate::cli::Command::Verify(args) = crate::cli::parse(&argv).unwrap() else {
+            panic!("verify")
+        };
+        let codes: Vec<_> = crate::gaps(&args, None, None)
+            .into_iter()
+            .map(|g| g.code)
+            .collect();
+        for (id, code) in DEDICATED_GAPS {
+            assert!(
+                codes.contains(code),
+                "{id} maps to {code}, which is not emitted"
+            );
+        }
     }
 }
 

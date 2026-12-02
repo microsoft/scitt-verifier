@@ -3,52 +3,15 @@ FAIL  Resource evidence does not meet the statement's requirements  (resource-fa
   Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
               verified
   Policy      corpus/image-reproduction v1: 4/4 requirements met
-  SNP report authentication          certificate[0]: SNP report signature and
-                                     AMD collateral authenticated; this is not
-                                     guest execution or platform policy
-                                     appraisal; certificate[3]: SNP report
-                                     signature and AMD collateral authenticated;
-                                     this is not guest execution or platform
-                                     policy appraisal
-  MAA evidence certificate coverage  certificate[0]: certificate report evidence
-                                     was appraised; this does not authenticate
-                                     its signing key or service association;
-                                     certificate[3]: certificate report evidence
-                                     was appraised; this does not authenticate
-                                     its signing key or service association
-  x CCE policy HOST_DATA: FAIL: certificate[0]: compared authenticated HOST_DATA
-    to SHA256 of the exact decoded security-policy-base64 bytes supplied by the
-    caller; certificate[3]: compared authenticated HOST_DATA to SHA256 of the
-    exact decoded security-policy-base64 bytes supplied by the caller
-  Note        MAA service signing-key, endpoint and connection identity are not
-              established; KID and public-key binding are not checked
-  Note        Evidence freshness is not checked
-  Note        UVM endorsements are not interpreted or checked; guest execution
-              and security-policy enforcement are not validated
-  Note        No relying-party platform acceptance policy, minimum TCB floor,
-              debug restriction or guest SVN minimum is evaluated; SNP
-              authenticity and VCEK/report TCB consistency do not establish such
-              a policy
-  Note        Certificate validity time and revocation are not checked
-  Note        Certificates without MAA evidence extensions are excluded from the
-              report-evidence scope, not treated as attested signing keys
-  Note        The certificate response, evidence-container association and
-              service/build metadata have unsigned scope; reports can be copied
-              between containers, and no binding to a live MAA service is
-              established
-  Note        certificate[1]: no MAA evidence extensions; excluded from
-              report-evidence scope
-  Note        certificate[2]: no MAA evidence extensions; excluded from
-              report-evidence scope
-  Note        MAA certificate evidence target: attestation.example; selected
-              from policy target.host. The target is acquisition metadata, not
-              authenticated report identity.
-  Note        The /certs service-version metadata observation was
-              "metadata-not-an-acceptance-requirement"; it was not compared with
-              the statement and does not affect acceptance.
-  Note        Saved maa-evidence.json metadata is unsigned and
-              collector-asserted; targetHost and serviceVersion do not
-              authenticate bundle origin or freshness.
+  Evidence    saved /certs bundle (collector-asserted) for attestation.example,
+              4 certificate(s), 2 with SNP report evidence
+  Certificate     AMD signature  HOST_DATA    Coverage
+  certificate[0]  PASS           FAIL         PASS
+  certificate[3]  PASS           FAIL         PASS
+  x CCE policy HOST_DATA: FAIL: HOST_DATA differs from SHA-256 of the
+    statement's execution policy: certificate[0], certificate[3]
+    expected  68bf9dde879290cb7e364ef0218e7685c02a19e9d25458920db616f11d9ae835
+    observed  0178240eff4ef968efdcd735b8bcee63578c4eb9e4264178f747df149bf57bff
   Next        The appraised evidence does not satisfy this requirement.
               Investigate the adapter finding before relying on the resource.
   ! signer root came from the statement itself -> pass --trusted-roots to pin it
@@ -57,5 +20,6 @@ FAIL  Resource evidence does not meet the statement's requirements  (resource-fa
               revocation, MAA service version, guest enforcement and UVM
               endorsement, platform TCB and SVN policy, certificates without MAA
               evidence, saved bundle metadata (unsigned), certificate
-              revocation, further MAA appraisal limits (see --verbose)
+              revocation, MAA evidence target, version and excluded certificates
+              (see --verbose)
 (exit 2)

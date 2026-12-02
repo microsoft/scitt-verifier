@@ -3,6 +3,8 @@ PASS  Statement meets policy and the resource evidence passed its scoped checks 
   Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
               verified
   Policy      corpus/image-reproduction v1: 4/4 requirements met
+  Evidence    saved published and rebuilt reproduction records
+              (operator-supplied)
   Statement reproduction claim  mst-tbs mst/public commit
                                 00101f769d872711356e080fbb089ac48589c60a version
                                 0.20.1-0-g00101f7; record
@@ -15,7 +17,7 @@ PASS  Statement meets policy and the resource evidence passed its scoped checks 
                                 context, CCF version and source date epoch agree
   Rebuild inputs                all 9 recorded inputs are identical
   Rebuilt filesystem layers     2 layers identical and in the same order
-  Scope       a supplied rebuild record matches the reproduction record this
+  Proves      a supplied rebuild record matches the reproduction record this
               statement commits to: the same recorded inputs and the same
               ordered filesystem layers. The rebuild is operator-asserted; this
               does not establish that it was performed independently, that any

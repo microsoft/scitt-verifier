@@ -21,7 +21,8 @@ scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy
 scitt-verifier verify --statement statement.cose --scitt-keys keys.cbor --policy policy.json --format json
 ```
 
-A statement-only pass reads:
+A statement-only pass reads as below; a failing MAA comparison as the second
+example:
 
 ```text
 PASS  Statement is transparent and meets policy  (statement-transparent, exit 0)
@@ -31,6 +32,28 @@ PASS  Statement is transparent and meets policy  (statement-transparent, exit 0)
   Policy      corpus/fixture-mst v1: 4/4 requirements met
   ! signer root came from the statement itself -> pass --trusted-roots to pin it
   Not proven  which artifact this is (no --artifact), certificate revocation
+```
+
+```text
+FAIL  Resource evidence does not meet the statement's requirements  (resource-failed, exit 2)
+  Signed      ES256, CN=example-envelope-signer
+  Registered  mst-test-scitt-verifier.confidential-ledger.azure.com, 1 receipt
+              verified
+  Policy      corpus/image-reproduction v1: 4/4 requirements met
+  Evidence    saved /certs bundle (collector-asserted) for attestation.example,
+              4 certificate(s), 2 with SNP report evidence
+  Certificate     AMD signature  HOST_DATA    Coverage
+  certificate[0]  PASS           FAIL         PASS
+  certificate[3]  PASS           FAIL         PASS
+  x CCE policy HOST_DATA: FAIL: HOST_DATA differs from SHA-256 of the
+    statement's execution policy: certificate[0], certificate[3]
+    expected  68bf9dde879290cb7e364ef0218e7685c02a19e9d25458920db616f11d9ae835
+    observed  0178240eff4ef968efdcd735b8bcee63578c4eb9e4264178f747df149bf57bff
+  Next        The appraised evidence does not satisfy this requirement.
+              Investigate the adapter finding before relying on the resource.
+  ! signer root came from the statement itself -> pass --trusted-roots to pin it
+  Not proven  which MAA service or key served the reports, report freshness
+              (reports may be replayed), ...
 ```
 
 The summary's layout, in order:
@@ -43,10 +66,18 @@ The summary's layout, in order:
   `N of M receipts verified` when any did not), `Artifact` when one was
   supplied, and `Policy` as `N/M requirements met`. A failing or unevaluable
   requirement is listed beneath as `x name: STATE: detail`.
-- **Resource checks.** With an adapter, each passing check is one aligned
-  line; a check that did not pass is an `x` item with its state and detail.
-  Checks blocked by one cause are named together with that cause once. The
-  adapter's scope is printed on a pass only.
+- **Resource checks.** With an adapter, `Evidence` says where the evidence
+  came from (live, or a saved bundle and who asserted its metadata) and how
+  much of it there was. When the findings cover more than one subject (ledger
+  nodes, MAA certificates) they are a table, one row per subject and one
+  `PASS`/`FAIL`/`CANNOT EVAL` column per check; otherwise each passing check
+  is one aligned line. A check that did not pass is an `x` item with its state
+  and detail, followed by `-> remedy` when the adapter knows how to make it
+  evaluable, and by the `expected` and `observed` values it compared (expected
+  once when shared, observed once or per subject). Checks blocked by one cause
+  are named together with that cause once. `Proves`, the adapter's own
+  sentence for what a pass establishes, is printed on a pass only; the full
+  scope stays in `ResourceAppraisalScoped` and in `--verbose`.
 - **Problems.** Error diagnostics as `x CODE: message`; warnings as `Note`
   lines. On a non-pass, the primary diagnostic's action is printed once as
   `Next`.
@@ -100,7 +131,15 @@ Its required `snp-validation`, `cce-policy-host-data`, and
 their policy commitments. A scoped pass does not establish MAA service
 identity, guest enforcement or freshness. The service version header is
 unsigned metadata, not an acceptance check; missing headers remain absent,
-never guessed.
+never guessed. Each fixed limit of the comparison is reported once, as its
+dedicated `Maa*` gap (`MaaSigningKeyBindingNotEstablished`,
+`MaaFreshnessNotEstablished`, `MaaGuestEnforcementNotEstablished`,
+`MaaPlatformPolicyNotAppraised`, `MaaCertificateValidityNotChecked`,
+`MaaCertificateScopeLimited`, `MaaSavedMetadataUnsigned`).
+`MaaAppraisalLimitation` gaps carry only what is particular to the run: the
+evidence target, the observed service version, and each certificate excluded
+for lacking MAA evidence extensions. MAA adds no `ResourceAppraisalNote`
+diagnostics for limits already reported as gaps.
 
 An authenticated-target success is emitted only after a pinned HTTPS request
 succeeds, not after constructing a TLS client. Collection/save completion is
@@ -307,6 +346,10 @@ Each entry has a stable `code`, a `category`, a `message`, and an `impact`. The
 codes exist so a fleet-wide report can answer "how many deployments went out
 without artifact binding" — a question no amount of grepping English sentences
 answers reliably.
+
+Each entry also has a short `label`, the words the text summary prints for it,
+and a `remedy`: what the reader can do to close the gap, or `null` when it is
+inherent to the run. Both are additive and do not change the schema version.
 
 ## Trust provenance
 

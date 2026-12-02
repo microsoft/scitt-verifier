@@ -12,7 +12,7 @@ use scitt_policy::adapters::amd_snp_device::AmdSnpDevicePolicy;
 use scitt_receipt::Sign1;
 
 use super::{AdapterAssessment, EvidenceSource};
-use crate::outcome::{AdapterCheck, CheckState};
+use crate::outcome::{AdapterCheck, AdapterSummary, CheckState};
 use crate::progress::Sink;
 #[cfg(feature = "adapter-amd-snp-device")]
 use crate::progress::State;
@@ -49,6 +49,29 @@ pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
         required_checks: required_checks(),
         scope: "no evidence was appraised".to_string(),
         notes: vec![reason],
+        gaps: Vec::new(),
+        summary: summary(None, false),
+    }
+}
+
+/// How the device appraisal reads in the text summary.
+fn summary(evidence: Option<String>, nonce_supplied: bool) -> AdapterSummary {
+    AdapterSummary {
+        proves: "the chip that signed the report is the device the statement names, its \
+                 firmware meets the TCB floor, and the report carries the supplied nonce"
+            .to_string(),
+        evidence,
+        // Without a nonce a stale report can never pass freshness, and the
+        // fix is in how the evidence was collected, not in this tool.
+        remedies: if nonce_supplied {
+            Vec::new()
+        } else {
+            vec![(
+                "freshness",
+                "collect the report with a fresh nonce and save it as nonce.hex",
+            )]
+        },
+        ..AdapterSummary::default()
     }
 }
 
@@ -234,6 +257,18 @@ pub fn appraise_evidence(
         required_checks: required_checks(),
         scope: SCOPE.to_string(),
         notes: appraisal.informational,
+        gaps: Vec::new(),
+        summary: summary(
+            Some(
+                if files[3].is_some() {
+                    "saved SNP report, VCEK and AMD chain, with the nonce it was requested with"
+                } else {
+                    "saved SNP report, VCEK and AMD chain, without a nonce"
+                }
+                .to_string(),
+            ),
+            files[3].is_some(),
+        ),
     }
 }
 

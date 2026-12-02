@@ -20,7 +20,7 @@ use scitt_receipt::Sign1;
 use std::path::Path;
 
 use crate::cli::Adapter;
-use crate::outcome::{AdapterCheck, AdapterFinding, CheckState};
+use crate::outcome::{AdapterCheck, AdapterFinding, AdapterSummary, CheckState, Gap};
 
 #[cfg_attr(not(feature = "adapter-azure-confidential-ledger"), allow(dead_code))]
 pub enum EvidenceSource<'a> {
@@ -38,7 +38,13 @@ pub struct AdapterAssessment {
     pub findings: Vec<AdapterFinding>,
     pub required_checks: Vec<String>,
     pub scope: String,
+    /// Observations that bound the result but are not gaps. Each becomes a
+    /// `ResourceAppraisalNote` diagnostic.
     pub notes: Vec<String>,
+    /// Limits of this appraisal reported as gaps, and therefore not repeated
+    /// as notes.
+    pub gaps: Vec<Gap>,
+    pub summary: AdapterSummary,
 }
 
 impl AdapterAssessment {
@@ -205,6 +211,8 @@ mod tests {
             required_checks: vec!["binding".into()],
             scope: "test".into(),
             notes: Vec::new(),
+            gaps: Vec::new(),
+            summary: AdapterSummary::default(),
         }
     }
 

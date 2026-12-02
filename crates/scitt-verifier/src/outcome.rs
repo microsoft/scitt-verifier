@@ -310,6 +310,27 @@ pub struct AdapterFinding {
     pub observed: Option<String>,
 }
 
+/// How an adapter's results read in the text summary.
+///
+/// Presentation only. It is never written to the record and never consulted
+/// for the verdict, so an adapter cannot use it to say more than its checks
+/// and findings do; it can only choose how they are laid out.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterSummary {
+    /// What a pass establishes, in one sentence. Printed only on a pass.
+    pub proves: String,
+    /// Where the evidence came from and how much of it there was.
+    pub evidence: Option<String>,
+    /// The heading for the subject column of the findings table.
+    pub subject: &'static str,
+    /// Short column headings, by check name, for the findings table. A check
+    /// with a column is shown per subject rather than on its own line.
+    pub columns: Vec<(&'static str, &'static str)>,
+    /// What the reader can do to make a check that did not pass evaluable,
+    /// by check name.
+    pub remedies: Vec<(&'static str, &'static str)>,
+}
+
 /// What this run checked, and what it did not.
 ///
 /// The four core checks are fixed fields because every run has an answer for
@@ -448,7 +469,10 @@ fn gap_label(code: &str) -> (&'static str, Option<&'static str>) {
         "MaaCertificateScopeLimited" => ("certificates without MAA evidence", None),
         "MaaVersionHeaderNotAttested" => ("MAA service version", None),
         "MaaSavedMetadataUnsigned" => ("saved bundle metadata (unsigned)", None),
-        "MaaAppraisalLimitation" => ("further MAA appraisal limits (see --verbose)", None),
+        "MaaAppraisalLimitation" => (
+            "MAA evidence target, version and excluded certificates (see --verbose)",
+            None,
+        ),
         _ => ("further limits (see --verbose)", None),
     }
 }
@@ -587,6 +611,8 @@ pub struct Assessment {
     pub acquisition: Option<Acquisition>,
     /// Present only when the statement was discovered rather than supplied.
     pub statement_source: Option<StatementSource>,
+    /// Layout for the selected adapter's results; `None` without an adapter.
+    pub adapter_summary: Option<AdapterSummary>,
 }
 
 impl Assessment {
@@ -615,6 +641,7 @@ impl Assessment {
             binding: BindingResult::not_requested(),
             acquisition: None,
             statement_source: None,
+            adapter_summary: None,
         }
     }
 }

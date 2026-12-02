@@ -111,10 +111,35 @@ fn unavailable_comparison_preserves_explicit_structured_limitations() {
         "MaaGuestEnforcementNotEstablished",
         "MaaPlatformPolicyNotAppraised",
         "MaaSavedMetadataUnsigned",
-        "MaaAppraisalLimitation",
     ] {
         assert!(gaps.iter().any(|gap| gap["code"] == code), "{code}");
     }
+    // Each limit is reported once: the dedicated gaps above are not restated
+    // as generic limitations or as appraisal notes.
+    for gap in gaps
+        .iter()
+        .filter(|g| g["code"] == "MaaAppraisalLimitation")
+    {
+        let message = gap["message"].as_str().unwrap();
+        for repeated in [
+            "freshness",
+            "Requested comparison only",
+            "UVM endorsements",
+            "unsigned and collector-asserted",
+        ] {
+            assert!(!message.contains(repeated), "{message}");
+        }
+    }
+    let diagnostics = record["appraisal"]["diagnostics"].as_array().unwrap();
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d["code"] == "ResourceAppraisalNote"
+                && d["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Requested comparison only"))),
+        "{record}"
+    );
     #[cfg(not(feature = "adapter-azure-attestation"))]
     assert!(adapter_check(&record, "snp-validation")["detail"]
         .as_str()

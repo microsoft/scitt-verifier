@@ -29,7 +29,7 @@ use scitt_receipt::Sign1;
 use super::{AdapterAssessment, EvidenceSource};
 #[cfg(feature = "adapter-azure-confidential-ledger")]
 use crate::outcome::AdapterFinding;
-use crate::outcome::{AdapterCheck, CheckState};
+use crate::outcome::{AdapterCheck, AdapterSummary, CheckState};
 use crate::progress::{Event, Sink, Stage, State};
 
 pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
@@ -49,6 +49,24 @@ pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
         required_checks: required_checks(),
         scope: "no evidence was appraised".to_string(),
         notes: vec![reason],
+        gaps: Vec::new(),
+        summary: summary(String::new(), None),
+    }
+}
+
+/// How the ledger appraisal reads in the text summary: one row per node.
+fn summary(proves: String, evidence: Option<String>) -> AdapterSummary {
+    AdapterSummary {
+        proves,
+        evidence,
+        subject: "Node",
+        columns: vec![
+            ("ledger-identity-binding", "Service key"),
+            ("snp-uvm-validation", "SNP / UVM"),
+            ("cce-policy-host-data", "Policy match"),
+            ("node-coverage", "Coverage"),
+        ],
+        remedies: Vec::new(),
     }
 }
 
@@ -398,12 +416,48 @@ pub fn appraise_evidence(
         )
     };
 
+    let collected = metadata
+        .collected_at
+        .clone()
+        .unwrap_or_else(|| "an unrecorded time".to_string());
+    // Observed and replayed evidence back the anchor differently, so the two
+    // never share a sentence here either.
+    let (proves, evidence) = if metadata.observed {
+        (
+            format!(
+                "every node observed on {} serves the ledger's identity and runs, on \
+                 AMD-attested hardware, the execution policy the statement commits to; not a \
+                 proof that those nodes are still serving",
+                metadata.ledger
+            ),
+            format!(
+                "observed live from {} at {collected}, {} node(s)",
+                metadata.ledger, metadata.node_count
+            ),
+        )
+    } else {
+        (
+            format!(
+                "every node in the saved recording of {} serves the ledger's identity and runs, \
+                 on AMD-attested hardware, the execution policy the statement commits to; not \
+                 an observation of the live ledger",
+                metadata.ledger
+            ),
+            format!(
+                "saved bundle recorded from {} at {collected} (collector-asserted), {} node(s)",
+                metadata.ledger, metadata.node_count
+            ),
+        )
+    };
+
     AdapterAssessment {
         checks,
         findings,
         required_checks: required_checks(),
         scope,
         notes,
+        gaps: Vec::new(),
+        summary: summary(proves, Some(evidence)),
     }
 }
 

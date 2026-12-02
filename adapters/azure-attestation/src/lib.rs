@@ -39,8 +39,53 @@ pub struct Finding {
 pub struct Appraisal {
     pub checks: Vec<Check>,
     pub findings: Vec<Finding>,
+    /// Observations about this evidence, such as certificates excluded from
+    /// the report scope. The fixed limits of every appraisal are
+    /// [`LIMITATIONS`], not repeated here.
     pub notes: Vec<String>,
 }
+
+/// One fixed limit of what any appraisal by this crate establishes.
+///
+/// Identified rather than only described so a caller that already reports a
+/// limit in its own terms can recognise it instead of printing it twice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limitation {
+    pub id: &'static str,
+    pub text: &'static str,
+}
+
+/// What a passing appraisal does not establish, whatever the evidence.
+pub const LIMITATIONS: &[Limitation] = &[
+    Limitation {
+        id: "service-identity",
+        text: "MAA service signing-key, endpoint and connection identity are not established; KID and public-key binding are not checked",
+    },
+    Limitation {
+        id: "freshness",
+        text: "Evidence freshness is not checked",
+    },
+    Limitation {
+        id: "guest-enforcement",
+        text: "UVM endorsements are not interpreted or checked; guest execution and security-policy enforcement are not validated",
+    },
+    Limitation {
+        id: "platform-policy",
+        text: "No relying-party platform acceptance policy, minimum TCB floor, debug restriction or guest SVN minimum is evaluated; SNP authenticity and VCEK/report TCB consistency do not establish such a policy",
+    },
+    Limitation {
+        id: "certificate-validity",
+        text: "Certificate validity time and revocation are not checked",
+    },
+    Limitation {
+        id: "certificate-scope",
+        text: "Certificates without MAA evidence extensions are excluded from the report-evidence scope, not treated as attested signing keys",
+    },
+    Limitation {
+        id: "unsigned-association",
+        text: "The certificate response, evidence-container association and service/build metadata have unsigned scope; reports can be copied between containers, and no binding to a live MAA service is established",
+    },
+];
 
 pub const CHECK_NAMES: &[(&str, &str)] = &[
     ("snp-validation", "SNP report authentication"),
@@ -63,15 +108,7 @@ pub fn unevaluated(reason: &str) -> Appraisal {
             })
             .collect(),
         findings: Vec::new(),
-        notes: vec![
-            "MAA service signing-key, endpoint and connection identity are not established; KID and public-key binding are not checked".into(),
-            "Evidence freshness is not checked".into(),
-            "UVM endorsements are not interpreted or checked; guest execution and security-policy enforcement are not validated".into(),
-            "No relying-party platform acceptance policy, minimum TCB floor, debug restriction or guest SVN minimum is evaluated; SNP authenticity and VCEK/report TCB consistency do not establish such a policy".into(),
-            "Certificate validity time and revocation are not checked".into(),
-            "Certificates without MAA evidence extensions are excluded from the report-evidence scope, not treated as attested signing keys".into(),
-            "The certificate response, evidence-container association and service/build metadata have unsigned scope; reports can be copied between containers, and no binding to a live MAA service is established".into(),
-        ],
+        notes: Vec::new(),
     }
 }
 
@@ -101,9 +138,16 @@ mod tests {
             .checks
             .iter()
             .all(|c| c.state == CheckState::CannotEvaluate));
-        assert!(appraisal.notes.iter().any(|n| n.contains("endpoint")));
-        assert!(appraisal.notes.iter().any(|n| n.contains("freshness")));
-        assert!(appraisal.notes.iter().any(|n| n.contains("unsigned")));
+        // The limits are stated once, as identified constants, for every
+        // appraisal; an unevaluated one must not read as having fewer.
+        let text: Vec<_> = LIMITATIONS.iter().map(|l| l.text).collect();
+        assert!(text.iter().any(|n| n.contains("endpoint")));
+        assert!(text.iter().any(|n| n.contains("freshness")));
+        assert!(text.iter().any(|n| n.contains("unsigned")));
+        let mut ids: Vec<_> = LIMITATIONS.iter().map(|l| l.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), LIMITATIONS.len(), "limitation ids are unique");
     }
 
     #[cfg(not(feature = "azure-attestation"))]

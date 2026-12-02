@@ -14,7 +14,7 @@ use scitt_policy::adapters::image_reproduction::ImageReproductionPolicy;
 use scitt_receipt::Sign1;
 
 use super::{AdapterAssessment, EvidenceSource};
-use crate::outcome::{AdapterCheck, AdapterFinding, CheckState};
+use crate::outcome::{AdapterCheck, AdapterFinding, AdapterSummary, CheckState};
 use crate::progress::{Event, Sink, Stage, State};
 
 /// File names inside the `--evidence` directory. Fixed, so a bundle cannot
@@ -50,6 +50,19 @@ pub fn not_attempted(reason: impl Into<String>) -> AdapterAssessment {
         required_checks: required_checks(),
         scope: "no evidence was appraised".to_string(),
         notes: vec![reason],
+        gaps: Vec::new(),
+        summary: summary(None),
+    }
+}
+
+/// The caveats live in what a pass proves rather than in gaps, so the whole
+/// scope is the sentence: a shorter one would drop that the rebuild is
+/// operator-asserted.
+fn summary(evidence: Option<String>) -> AdapterSummary {
+    AdapterSummary {
+        proves: SCOPE.to_string(),
+        evidence,
+        ..AdapterSummary::default()
     }
 }
 
@@ -171,6 +184,10 @@ pub fn appraise_evidence(
         required_checks: required_checks(),
         scope: SCOPE.to_string(),
         notes: appraisal.informational,
+        gaps: Vec::new(),
+        summary: summary(Some(
+            "saved published and rebuilt reproduction records (operator-supplied)".to_string(),
+        )),
     }
 }
 

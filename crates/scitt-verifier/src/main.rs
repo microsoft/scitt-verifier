@@ -704,15 +704,8 @@ fn evaluate_with(
     diagnostics.extend(diagnose_resource(verdict, resource.as_ref()));
     let primary = choose_primary(verdict, &diagnostics);
     let mut not_checked = gaps(args, Some(&facts), Some(&decision));
-    if let (Some(cli::Adapter::AzureAttestation), Some(resource)) = (args.adapter, &resource) {
-        not_checked.extend(resource.notes.iter().map(|note| {
-            Gap::new(
-                "MaaAppraisalLimitation",
-                Category::Binding,
-                note.clone(),
-                "interpret the MAA comparison only within these stated limitations",
-            )
-        }));
+    if let Some(resource) = &resource {
+        not_checked.extend(resource.gaps.iter().cloned());
     }
 
     Assessment {
@@ -731,6 +724,7 @@ fn evaluate_with(
         binding,
         acquisition: resolved.acquisition,
         statement_source: None,
+        adapter_summary: resource.as_ref().map(|r| r.summary.clone()),
     }
 }
 
@@ -2361,7 +2355,7 @@ fn gaps(
         gaps.push(Gap::new(
             "MaaSigningKeyBindingNotEstablished",
             Category::Binding,
-            "MAA service, signing-key and serving-node identity are not authenticated; REPORT_DATA KID binding is not checked.",
+            "MAA service, signing-key and serving-node identity are not authenticated; REPORT_DATA KID binding is not checked. The certificate response and its evidence association are unsigned, so reports can be copied between certificates.",
             "matching authenticated report HOST_DATA does not establish service or key identity",
         ));
         gaps.push(Gap::new(
@@ -2847,6 +2841,8 @@ mod resource_tests {
                 .collect(),
             scope: "scope".into(),
             notes: Vec::new(),
+            gaps: Vec::new(),
+            summary: Default::default(),
         }
     }
 

@@ -13,7 +13,19 @@ rest join one `Not proven` list. On a non-pass the primary diagnostic's action
 is printed once as `Next`. Output is always ASCII. Stage progress is shown on
 one transient stderr line only when stderr is a terminal; `--verbose` keeps the
 full transcript. Each `appraisal.notChecked` entry in JSON gains additive
-`label` and `remedy` fields; exit codes are unchanged. (#73)
+`label` and `remedy` fields; exit codes are unchanged.
+
+Adapters now describe their results as data: where the evidence came from,
+what a pass proves, and, when findings cover several ledger nodes or MAA
+certificates, a subject-by-check table with the expected and observed values
+of anything that did not pass. Adapter check details are one short factual
+sentence, and MAA no longer joins one per certificate. MAA reports each fixed
+limit once, as its dedicated `Maa*` gap: `MaaAppraisalLimitation` no longer
+repeats those limits or the saved-metadata caveat, the "Requested comparison
+only" note is gone, and limits are no longer duplicated as
+`ResourceAppraisalNote` diagnostics. `MaaSigningKeyBindingNotEstablished` now
+also states that the certificate response is unsigned, so reports can be
+copied between certificates. (#73)
 
 ### TAV 2.0.2 and crates.io readiness
 
