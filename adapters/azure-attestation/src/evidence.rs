@@ -40,7 +40,7 @@ pub(crate) struct Evidence {
     pub report: Vec<u8>,
     pub chain: Vec<Vec<u8>>,
     pub uvm_endorsement: Result<Vec<u8>, String>,
-    pub subject_cns: Vec<String>,
+    pub subject_cns: Result<Vec<String>, String>,
 }
 
 fn bounded_decode(text: &str, alphabet: Alphabet, limit: usize) -> Result<Vec<u8>, String> {
@@ -101,7 +101,10 @@ fn parse_uvm_endorsement(raw: Option<&serde_json::Value>) -> Result<Vec<u8>, Str
         .map_err(|e| format!("MAA UVM endorsement base64url: {e}"))
 }
 
-fn parse_evidence(raw: &[u8], subject_cns: Vec<String>) -> Result<Evidence, String> {
+fn parse_evidence(
+    raw: &[u8],
+    subject_cns: Result<Vec<String>, String>,
+) -> Result<Evidence, String> {
     let raw: RawEvidence =
         serde_json::from_str(utf8_string(raw)?).map_err(|e| format!("MAA evidence JSON: {e}"))?;
     let report = bounded_decode(&raw.snp_report, Alphabet::UrlSafe, 1184)?;
@@ -127,17 +130,109 @@ fn parse_evidence(raw: &[u8], subject_cns: Vec<String>) -> Result<Evidence, Stri
     })
 }
 
+const OID_COMMON_NAME_DER: &[u8] = &[0x55, 0x04, 0x03];
+
+fn read_tlv_strict(der: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *der.first()?;
+    if tag & 0x1f == 0x1f {
+        return None;
+    }
+    let first = *der.get(1)?;
+    let (length, offset) = if first < 0x80 {
+        (usize::from(first), 2)
+    } else {
+        let count = usize::from(first & 0x7f);
+        if count == 0 || count > 4 || der.len() < 2 + count || der[2] == 0 {
+            return None;
+        }
+        let length = der[2..2 + count]
+            .iter()
+            .fold(0usize, |n, b| (n << 8) | usize::from(*b));
+        if length < 0x80 {
+            return None;
+        }
+        (length, 2 + count)
+    };
+    let end = offset.checked_add(length)?;
+    let value = der.get(offset..end)?;
+    let rest = der.get(end..)?;
+    Some((tag, value, rest))
+}
+
+/// Strictly extract every Common Name (`2.5.4.3`) attribute from a DER X.509 `Name`.
+///
+/// Unlike `scitt_receipt::der::parse_name_attributes` (which is for display and
+/// silently skips BMPString, UniversalString, and undecodable attributes), this
+/// counts every CN attribute and rejects malformed DER or unsupported encodings
+/// so a conflicting CN cannot hide behind an unsupported string tag.
+fn parse_subject_cns_strict(name_der: &[u8]) -> Result<Vec<String>, String> {
+    let Some((0x30, mut rdns, [])) = read_tlv_strict(name_der) else {
+        return Err("certificate subject Name is malformed DER".into());
+    };
+    let mut cn_count = 0usize;
+    let mut cns = Vec::new();
+    let mut unsupported_encoding: Option<String> = None;
+
+    while !rdns.is_empty() {
+        let Some((0x31, mut pairs, rest)) = read_tlv_strict(rdns) else {
+            return Err("certificate subject RDN is malformed DER".into());
+        };
+        rdns = rest;
+        if pairs.is_empty() {
+            return Err("certificate subject contains an empty RDN".into());
+        }
+        while !pairs.is_empty() {
+            let Some((0x30, pair, pair_rest)) = read_tlv_strict(pairs) else {
+                return Err("certificate subject AttributeTypeAndValue is malformed DER".into());
+            };
+            pairs = pair_rest;
+            let Some((0x06, oid_bytes, after_oid)) = read_tlv_strict(pair) else {
+                return Err("certificate subject attribute OID is malformed DER".into());
+            };
+            let Some((value_tag, value_bytes, [])) = read_tlv_strict(after_oid) else {
+                return Err("certificate subject attribute value is malformed DER".into());
+            };
+            if oid_bytes != OID_COMMON_NAME_DER {
+                continue;
+            }
+            cn_count += 1;
+            if !matches!(value_tag, 0x0c | 0x13 | 0x16 | 0x14) {
+                if unsupported_encoding.is_none() {
+                    unsupported_encoding = Some(format!(
+                        "leaf certificate subject CN uses unsupported DER string encoding (tag 0x{value_tag:02x})"
+                    ));
+                }
+                continue;
+            }
+            match core::str::from_utf8(value_bytes) {
+                Ok(text) => cns.push(text.to_string()),
+                Err(_) => {
+                    if unsupported_encoding.is_none() {
+                        unsupported_encoding =
+                            Some("leaf certificate subject CN bytes are not valid UTF-8".into());
+                    }
+                }
+            }
+        }
+    }
+
+    if cn_count > 1 {
+        return Err(format!(
+            "leaf evidence certificate carries multiple subject CN attributes ({cn_count})"
+        ));
+    }
+    if let Some(reason) = unsupported_encoding {
+        return Err(reason);
+    }
+    Ok(cns)
+}
+
 fn subject_cns(
     cert: &<tav_crypto::Crypto as CertificateBackend>::Certificate,
 ) -> Result<Vec<String>, String> {
     let subject_der = <tav_crypto::Crypto as CertificateBackend>::subject_name_der(cert)
         .map_err(|e| format!("reading certificate subject: {e}"))?;
-    let attrs = scitt_receipt::der::parse_name_attributes(&subject_der);
-    Ok(attrs
-        .into_iter()
-        .filter(|(key, _)| key == "CN")
-        .map(|(_, value)| value)
-        .collect())
+    parse_subject_cns_strict(&subject_der)
 }
 
 fn key_evidence(key: &Key) -> Result<Option<Evidence>, String> {
@@ -163,7 +258,7 @@ fn key_evidence(key: &Key) -> Result<Option<Evidence>, String> {
                 if utf8_string(&kind)? != "acisevsnp" {
                     return Err("unsupported MAA evidence type; expected acisevsnp".into());
                 }
-                let cns = subject_cns(&cert)?;
+                let cns = subject_cns(&cert);
                 evidence = Some(parse_evidence(&raw, cns)?);
             }
             (Some(_), Some(_)) => {
@@ -288,7 +383,25 @@ fn check_subject_cn(
         return;
     }
     let expected = format!("https://{}", requirements.target_host);
-    match evidence.subject_cns.as_slice() {
+    let cns = match &evidence.subject_cns {
+        Ok(cns) => cns,
+        Err(reason) => {
+            finding(
+                appraisal,
+                "maa-certificate-cn",
+                subject,
+                CheckState::Fail,
+                reason.clone(),
+            );
+            let entry = appraisal
+                .findings
+                .last_mut()
+                .expect("finding just inserted");
+            entry.expected = Some(expected);
+            return;
+        }
+    };
+    match cns.as_slice() {
         [observed] if observed == &expected => {
             finding(
                 appraisal,
@@ -426,6 +539,19 @@ fn incomplete(appraisal: &mut Appraisal, subject: &str, detail: &str) {
             subject,
             CheckState::CannotEvaluate,
             "no authenticated report was available for this certificate",
+        );
+    }
+    if !appraisal
+        .findings
+        .iter()
+        .any(|f| f.check == "maa-certificate-cn" && f.subject == subject)
+    {
+        finding(
+            appraisal,
+            "maa-certificate-cn",
+            subject,
+            CheckState::CannotEvaluate,
+            "certificate subject CN was not evaluated because certificate evidence could not be parsed",
         );
     }
 }
@@ -888,12 +1014,127 @@ mod tests {
             }
             let evidence = parse_evidence(
                 &der_utf8(&serde_json::to_vec(&minimal).unwrap()),
-                vec!["https://sharedweu.weu.attest.azure.net".into()],
+                Ok(vec!["https://sharedweu.weu.attest.azure.net".into()]),
             )
             .unwrap();
             let verified = crate::snp::verify(&evidence, &public_policy_digest(), &reqs).unwrap();
             assert_eq!(verified.uvm_endorsement.state, CheckState::Fail);
         }
+    }
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if value.len() < 128 {
+            out.push(u8::try_from(value.len()).unwrap());
+        } else {
+            let bytes = value.len().to_be_bytes();
+            let bytes = &bytes[bytes.iter().position(|b| *b != 0).unwrap()..];
+            out.push(0x80 | u8::try_from(bytes.len()).unwrap());
+            out.extend_from_slice(bytes);
+        }
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn der_cn_rdn(value_tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut atv = der_tlv(0x06, OID_COMMON_NAME_DER);
+        atv.extend_from_slice(&der_tlv(value_tag, value));
+        der_tlv(0x31, &der_tlv(0x30, &atv))
+    }
+
+    #[test]
+    fn strict_subject_cn_parser_rejects_mixed_encoding_duplicates_and_unsupported_tags() {
+        let expected = b"https://sharedweu.weu.attest.azure.net";
+        let single_utf8 = der_tlv(0x30, &der_cn_rdn(0x0c, expected));
+        assert_eq!(
+            parse_subject_cns_strict(&single_utf8).unwrap(),
+            vec!["https://sharedweu.weu.attest.azure.net"]
+        );
+
+        // Mixed-encoding duplicate: valid UTF8String CN + conflicting BMPString CN.
+        let bmp_value: Vec<u8> = "https://evil.attest.azure.net"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let mut mixed = der_cn_rdn(0x0c, expected);
+        mixed.extend_from_slice(&der_cn_rdn(0x1e, &bmp_value));
+        let mixed_name = der_tlv(0x30, &mixed);
+        let err = parse_subject_cns_strict(&mixed_name).unwrap_err();
+        assert!(err.contains("multiple subject CN"), "{err}");
+
+        // Single BMPString CN and UniversalString CN are rejected rather than silently skipped.
+        let single_bmp = der_tlv(0x30, &der_cn_rdn(0x1e, &bmp_value));
+        let err = parse_subject_cns_strict(&single_bmp).unwrap_err();
+        assert!(err.contains("unsupported DER string encoding"), "{err}");
+
+        let universal_value: Vec<u8> = "https://sharedweu.weu.attest.azure.net"
+            .chars()
+            .flat_map(|c| (c as u32).to_be_bytes())
+            .collect();
+        let single_universal = der_tlv(0x30, &der_cn_rdn(0x1c, &universal_value));
+        let err = parse_subject_cns_strict(&single_universal).unwrap_err();
+        assert!(err.contains("unsupported DER string encoding"), "{err}");
+
+        // Trailing garbage after Name SEQUENCE is rejected.
+        let mut trailing = single_utf8;
+        trailing.push(0x00);
+        assert!(parse_subject_cns_strict(&trailing).is_err());
+    }
+
+    #[test]
+    fn later_key_evidence_failure_marks_certificate_cn_cannot_evaluate() {
+        let mut json: serde_json::Value = serde_json::from_slice(PUBLIC_CERTS).unwrap();
+        // Key[0] has a valid matching CN; corrupt Key[3]'s x5c so key_evidence fails on it.
+        json["keys"][3]["x5c"][0] = serde_json::json!("not-valid-base64!!!");
+        let bytes = serde_json::to_vec(&json).unwrap();
+        let result = appraise(&bytes, &public_policy_digest(), &public_requirements());
+        assert_eq!(
+            state(&result, "maa-certificate-cn"),
+            CheckState::CannotEvaluate,
+            "{result:#?}"
+        );
+        assert_eq!(state(&result, "snp-validation"), CheckState::Fail);
+        assert_eq!(state(&result, "maa-certificate-coverage"), CheckState::Fail);
+    }
+
+    #[test]
+    fn cn_failure_is_preserved_when_snp_verification_fails() {
+        let json: serde_json::Value = serde_json::from_slice(PUBLIC_CERTS).unwrap();
+        let raw = raw_evidence(&certificate_der(&json, 0));
+        let mut evidence = parse_evidence(
+            &der_utf8(
+                &serde_json::to_vec(&serde_json::json!({
+                    "SnpReport": raw.snp_report,
+                    "VcekCertChain": raw.vcek_cert_chain,
+                    "Endorsements": raw.endorsements,
+                }))
+                .unwrap(),
+            ),
+            Ok(vec!["https://wrong.attest.azure.net".into()]),
+        )
+        .unwrap();
+        // Corrupt the SNP report so SNP verification fails after the CN check runs.
+        evidence.report[0] ^= 0xff;
+        let mut appraisal = crate::unevaluated("test");
+        let reqs = public_requirements();
+        appraise_report(
+            &mut appraisal,
+            "key[0]",
+            &evidence,
+            &public_policy_digest(),
+            &reqs,
+        );
+        let cn_findings: Vec<_> = appraisal
+            .findings
+            .iter()
+            .filter(|f| f.check == "maa-certificate-cn")
+            .collect();
+        assert_eq!(cn_findings.len(), 1, "{appraisal:#?}");
+        assert_eq!(cn_findings[0].state, CheckState::Fail);
+        assert!(appraisal
+            .findings
+            .iter()
+            .any(|f| f.check == "snp-validation" && f.state == CheckState::Fail));
     }
 
     #[test]
@@ -907,9 +1148,11 @@ mod tests {
             serde_json::json!({"SnpReport": raw.snp_report, "VcekCertChain": "?"}),
             serde_json::json!({"SnpReport": raw.snp_report, "VcekCertChain": standard_encode(b"not a PEM chain")}),
         ] {
-            assert!(
-                parse_evidence(&der_utf8(&serde_json::to_vec(&invalid).unwrap()), vec![]).is_err()
-            );
+            assert!(parse_evidence(
+                &der_utf8(&serde_json::to_vec(&invalid).unwrap()),
+                Ok(vec![])
+            )
+            .is_err());
         }
     }
 }
