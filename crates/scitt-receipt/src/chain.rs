@@ -306,6 +306,16 @@ async fn attempt(
     };
 
     let time = std::time::Duration::from_secs(seconds);
+    // A malformed leaf EKU, such as a duplicated extension, is a finding about
+    // the certificate, so it must be reported as invalid. Our strict parser
+    // decides that before TAV is asked about criticality: TAV refuses the same
+    // certificate with an error that would otherwise surface as "could not
+    // evaluate", turning a definite failure into an unanswered one.
+    if check_purpose {
+        if let Err(e) = der::parse_certificate_eku_oids_strict(&chain[0]) {
+            return Ok(Outcome::Invalid(e.to_string()));
+        }
+    }
     let critical_leaf_eku = check_purpose
         && Backend::extension_criticality(&parsed[0], EKU_OID)
             .map_err(|e| Error::Crypto(format!("could not inspect leaf EKU: {e}")))?

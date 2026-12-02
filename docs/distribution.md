@@ -18,22 +18,24 @@ how it gets there.
 
 ## Why crates.io is blocked
 
-`scitt-receipt` depends on `tee-attestation-verification-cose`, which depends on
-`cborrs` — the formally verified CBOR parser extracted from
-[EverParse](https://github.com/project-everest/everparse) — via a **git**
-dependency pinned to a commit.
+crates.io forbids git dependencies in published crates, and `scitt-receipt`
+still takes the `tee-attestation-verification-*` crates from git, pinned to the
+tav-2.0.2 release.
 
-crates.io forbids git dependencies in published crates. That makes the
-dependency chain unpublishable, transitively, all the way up to this repository.
+The original blocker, the `cborrs` git dependency from
+[EverParse](https://github.com/project-everest/everparse), is gone: TAV now
+vendors it, and its releases attach `.crate` files. What remains is for TAV to
+publish those crates to crates.io. When it does, the workspace swaps the git
+pins for registry versions and publishes. (#70)
 
-Options, in order of preference:
+The manifests are otherwise ready:
 
-1. **The EverParse team publishes `cborrs` to crates.io.** Everything else
-   follows automatically. Worth asking.
-2. **The CCF team publishes the `cose` and `crypto` crates**, which requires
-   option 1 first.
-3. **Vendor `cborrs`.** Fast, but forks a formally verified artifact, which
-   forfeits most of the reason for choosing it.
+* Internal crates are declared once in the root `[workspace.dependencies]`
+  with an exact `version`, which `cargo publish` requires alongside `path`.
+  Bump it together with `[workspace.package].version`.
+* Every published crate inherits `license`, `repository`, `readme`,
+  `keywords` and `categories` from the workspace.
+* `scitt-wasm` sets `publish = false`; it ships through npm.
 
 Until then: binaries, containers, and WASM are unaffected. Only `cargo add
 scitt-receipt` is unavailable, which affects Rust library consumers and nobody

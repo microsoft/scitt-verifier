@@ -19,6 +19,9 @@ rust-version = "1.85"
 license = "MIT"
 repository = "https://github.com/microsoft/scitt-verifier"
 authors = ["Microsoft Corporation"]
+readme = "README.md"
+keywords = ["scitt", "transparency", "cose", "ccf", "supply-chain"]
+categories = ["cryptography", "authentication"]
 
 [workspace.dependencies]
 # Verification primitives reused from the CCF team's portable Rust libraries.
@@ -27,10 +30,11 @@ authors = ["Microsoft Corporation"]
 # layer of a security gate, so an upgrade should be a reviewed commit in this
 # repository, never something that happens because an upstream tag moved.
 #
-# These are not on crates.io — they depend transitively on EverParse's `cborrs`
-# via git, which crates.io forbids. See docs/distribution.md.
-tav-cose = { package = "tee-attestation-verification-cose", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "c2562cb6a2995c18d088b92ab39801e6b444bbf0", default-features = false }
-tav-crypto = { package = "tee-attestation-verification-crypto", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "c2562cb6a2995c18d088b92ab39801e6b444bbf0", default-features = false }
+# `tav-2.0.2`. Still git dependencies, which is what keeps this workspace off
+# crates.io: TAV now vendors EverParse and attaches `.crate` files to its
+# releases, but has not published them there yet. See docs/distribution.md.
+tav-cose = { package = "tee-attestation-verification-cose", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "4ce928b3885645eb6876975b78d2ce72867cacab", default-features = false }
+tav-crypto = { package = "tee-attestation-verification-crypto", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "4ce928b3885645eb6876975b78d2ce72867cacab", default-features = false }
 # SEV-SNP report verification for the optional adapters, plus UVM endorsement
 # verification for azure-confidential-ledger. Built only when one of their
 # features is on.
@@ -43,8 +47,25 @@ tav-crypto = { package = "tee-attestation-verification-crypto", git = "https://g
 # Windows CNG on Windows, and WebCrypto in WASM. Native builds outside Windows
 # therefore need OpenSSL. WebCrypto is async, so the verification core is
 # written once against TAV's async traits; native callers use sync wrappers.
-tav-caci = { package = "tee-attestation-verification-caci", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "c2562cb6a2995c18d088b92ab39801e6b444bbf0", default-features = false }
+tav-caci = { package = "tee-attestation-verification-caci", git = "https://github.com/microsoft/TEE-Attestation-Verification.git", rev = "4ce928b3885645eb6876975b78d2ce72867cacab", default-features = false }
 sha2 = { version = "0.10", default-features = false }
+
+# This workspace's own crates. Declared once here, with a version as well as a
+# path, so that each member can be packaged for crates.io and a release bumps
+# the version in this file only. Exact (`=`) because these crates are released
+# together and were only ever tested together. Default features are off; every
+# member already turns on the ones it needs.
+#
+# The adapters are keyed by the short names `scitt-verifier`, their only
+# consumer, imports them under: cargo does not allow a rename on an inherited
+# dependency, so the rename has to live here.
+scitt-receipt = { path = "crates/scitt-receipt", version = "=0.5.0", default-features = false }
+scitt-policy = { path = "crates/scitt-policy", version = "=0.5.0", default-features = false }
+scitt-network = { path = "crates/scitt-network", version = "=0.5.0", default-features = false }
+acl = { package = "scitt-adapter-azure-confidential-ledger", path = "adapters/azure-confidential-ledger", version = "=0.5.0", default-features = false }
+maa = { package = "scitt-adapter-azure-attestation", path = "adapters/azure-attestation", version = "=0.5.0", default-features = false }
+repro = { package = "scitt-adapter-image-reproduction", path = "adapters/image-reproduction", version = "=0.5.0", default-features = false }
+snpdev = { package = "scitt-adapter-amd-snp-device", path = "adapters/amd-snp-device", version = "=0.5.0", default-features = false }
 
 # Size budget: the release binary is a deployment gate that ships in CI images.
 [profile.release]

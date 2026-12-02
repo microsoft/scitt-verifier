@@ -5,16 +5,16 @@
 //! endorsement is authenticated independently, and only then are the two
 //! appraised together against the consumer's requirements.
 //!
-//! Two things the library does *not* do are done here, and both are the kind
-//! of gap that reports success rather than failure if left alone:
+//! Two checks are made here as well as, or instead of, in the library, and
+//! both guard a gap that would report success rather than failure:
 //!
-//! 1. **The EKU predicate is enforced here.** The library's `did:x509` handling
-//!    pins the chain root and discards everything after `::`, so a DID that
-//!    names `::eku:…` is parsed and then not checked. A root pin alone does
-//!    not distinguish signing roles, and the UVM endorsement was observed
-//!    sharing a root with statement signing — differing *only* in EKU. So a
-//!    root-only check would accept a statement-signing certificate as a UVM
-//!    endorsement.
+//! 1. **The EKU predicate is required and enforced here too.** A root pin
+//!    alone does not distinguish signing roles, and the UVM endorsement was
+//!    observed sharing a root with statement signing — differing *only* in
+//!    EKU. So a root-only check would accept a statement-signing certificate
+//!    as a UVM endorsement. The library checks the EKU since TAV 2.x, but only
+//!    because it is handed one; the policy keeps it as a separate field, so
+//!    this module joins the two and refuses to run without it.
 //! 2. **An empty TCB floor is refused rather than passed.** The library skips
 //!    the TCB comparison entirely when the floor is empty, so an unconfigured
 //!    floor silently accepts any TCB. A consumer who configured nothing must
@@ -77,6 +77,7 @@ pub(crate) fn verify_node(
     // any evidence is looked at, so the refusal cannot be mistaken for a
     // finding about this node.
     let minimum_tcb = tcb_floor(requirements)?;
+    let uvm_did = trusted_uvm_did(requirements)?;
 
     if evidence.amd_endorsements.len() != AMD_ENDORSEMENT_COUNT {
         return Err(format!(
@@ -103,14 +104,16 @@ pub(crate) fn verify_node(
     enforce_floor_covers_this_node(&report, requirements)?;
 
     // Stage 2: the UVM endorsement's own signature and chain, anchored to the
-    // did:x509 the consumer configured.
-    let uvm = tav::verify_uvm_endorsement(&evidence.uvm_endorsement, &requirements.uvm_did_x509)
+    // did:x509 the consumer configured, EKU included.
+    let uvm = tav::verify_uvm_endorsement(&evidence.uvm_endorsement, &uvm_did)
         .map_err(|e| format!("UVM endorsement did not verify: {}", describe(&e)))?;
 
-    // The predicate the library dropped. Done after stage 2 so it runs against
-    // an endorsement whose signature and chain already authenticated: checking
-    // an EKU on an unverified certificate would prove nothing.
-    enforce_uvm_eku(evidence, requirements)?;
+    // The same predicate through this crate's own resolver, so the statement
+    // path and the UVM path agree about what a did:x509 means. Done after
+    // stage 2 so it runs against an endorsement whose signature and chain
+    // already authenticated: checking an EKU on an unverified certificate would
+    // prove nothing.
+    enforce_uvm_eku(evidence, &uvm_did)?;
 
     // Stage 3: platform requirements, plus the library's own HOST_DATA check.
     // The report is `Copy`, so passing it by value here leaves it usable for
@@ -248,21 +251,34 @@ fn cpuid_for(generation: &str) -> Result<Cpuid, String> {
     Ok(Cpuid::from(raw))
 }
 
-/// Enforce the EKU predicate the attestation library parses and ignores.
+/// The did:x509 the UVM endorsement must satisfy: the configured anchor with
+/// the configured EKU.
 ///
-/// Resolved against the endorsement's own `x5chain`, using the same `did:x509`
-/// resolver the statement path uses, so the two agree about what a DID means.
-fn enforce_uvm_eku(evidence: &NodeEvidence, requirements: &Requirements) -> Result<(), String> {
-    use scitt_receipt::didx509;
-
+/// Built from configuration rather than from anything the endorsement asserts
+/// about itself. An endorsement does not get to nominate the EKU that would
+/// make it acceptable.
+fn trusted_uvm_did(requirements: &Requirements) -> Result<String, String> {
     if requirements.uvm_eku.is_empty() {
         return Err(
-            "no UVM endorsement EKU is configured; the attestation library pins only the \
-             chain root, and the UVM endorsement shares its root with statement signing, \
-             so without an EKU a statement-signing certificate would be accepted"
+            "no UVM endorsement EKU is configured; a chain-root pin alone does not \
+             distinguish signing roles, and the UVM endorsement shares its root with \
+             statement signing, so without an EKU a statement-signing certificate would \
+             be accepted"
                 .to_string(),
         );
     }
+    Ok(format!(
+        "{}::eku:{}",
+        requirements.uvm_did_x509, requirements.uvm_eku
+    ))
+}
+
+/// Enforce the EKU predicate with this crate's own `did:x509` resolver.
+///
+/// Resolved against the endorsement's own `x5chain`, using the same resolver
+/// the statement path uses, so the two agree about what a DID means.
+fn enforce_uvm_eku(evidence: &NodeEvidence, did: &str) -> Result<(), String> {
+    use scitt_receipt::didx509;
 
     let sign1 = scitt_receipt::Sign1::parse(&evidence.uvm_endorsement)
         .map_err(|e| format!("the UVM endorsement is not a COSE_Sign1 document: {e}"))?;
@@ -273,14 +289,7 @@ fn enforce_uvm_eku(evidence: &NodeEvidence, requirements: &Requirements) -> Resu
         );
     }
 
-    // Built from the configured anchor and the configured EKU rather than from
-    // anything the endorsement asserts about itself. An endorsement does not
-    // get to nominate the EKU that would make it acceptable.
-    let did = format!(
-        "{}::eku:{}",
-        requirements.uvm_did_x509, requirements.uvm_eku
-    );
-    let parsed = didx509::parse(&did)
+    let parsed = didx509::parse(did)
         .map_err(|e| format!("the configured UVM did:x509 is not usable as written: {e}"))?;
 
     match didx509::resolve(&parsed, &chain) {
@@ -480,11 +489,53 @@ mod tests {
             amd_endorsements: Vec::new(),
             uvm_endorsement: Vec::new(),
         };
-        let err = enforce_uvm_eku(&evidence, &req).unwrap_err();
+        let err = verify_node(&evidence, &[0; 32], &req).unwrap_err();
         assert!(
             err.contains("no UVM endorsement EKU is configured"),
             "{err}"
         );
+    }
+
+    /// A real UVM endorsement served by node 5b84f3487014 of
+    /// `mst-test-scitt-verifier`, the same node as `tests/fixtures/node.pem`
+    /// and under the same terms: public, and from a ledger that is ours.
+    ///
+    /// Real rather than synthesised because what it guards is agreement with
+    /// the library about the shape of the trusted DID. Since TAV 2.x the
+    /// library requires `::eku:<oid>` and compares it against the
+    /// endorsement's `iss` exactly, so handing it the bare anchor rejected
+    /// every genuine endorsement — and only a genuine one shows that.
+    const UVM_ENDORSEMENT: &[u8] = include_bytes!("../tests/fixtures/uvm-endorsement.cose");
+    const UVM_ANCHOR: &str = "did:x509:0:sha256:I__iuL25oXEVFdTP_aBLx_eT1RPHbCQ_ECBQfYZpt9s";
+
+    fn genuine_uvm_requirements() -> Requirements {
+        let mut req = requirements(Vec::new());
+        req.uvm_did_x509 = UVM_ANCHOR.into();
+        req
+    }
+
+    #[test]
+    fn a_genuine_uvm_endorsement_verifies_against_the_configured_anchor_and_eku() {
+        let req = genuine_uvm_requirements();
+        let did = trusted_uvm_did(&req).unwrap();
+        tav::verify_uvm_endorsement(UVM_ENDORSEMENT, &did)
+            .unwrap_or_else(|e| panic!("library rejected {did}: {}", describe(&e)));
+        let evidence = NodeEvidence {
+            node_id: "n".into(),
+            certificate_pem: Vec::new(),
+            snp_report: Vec::new(),
+            amd_endorsements: Vec::new(),
+            uvm_endorsement: UVM_ENDORSEMENT.to_vec(),
+        };
+        enforce_uvm_eku(&evidence, &did).unwrap();
+    }
+
+    #[test]
+    fn a_genuine_uvm_endorsement_is_refused_under_a_different_eku() {
+        let mut req = genuine_uvm_requirements();
+        req.uvm_eku = "1.3.6.1.4.1.311.76.59.1.3".into();
+        let did = trusted_uvm_did(&req).unwrap();
+        assert!(tav::verify_uvm_endorsement(UVM_ENDORSEMENT, &did).is_err());
     }
 
     #[test]

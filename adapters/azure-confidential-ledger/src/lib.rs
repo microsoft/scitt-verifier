@@ -259,16 +259,17 @@ pub struct NodeOutcome {
 /// appraising — evidence does not get to say what would make it acceptable.
 #[derive(Debug, Clone)]
 pub struct Requirements {
-    /// The did:x509 the UVM endorsement chain must anchor to.
+    /// The bare did:x509 the UVM endorsement chain must anchor to, without
+    /// `::` components.
     pub uvm_did_x509: String,
     /// The expected UVM feed, e.g. `ContainerPlat-AMD-UVM`.
     pub uvm_feed: String,
     /// The EKU the UVM endorsement's signer must carry.
     ///
-    /// Enforced by this crate rather than by TAV: TAV's did:x509 parser
-    /// discards everything after `::`, so a declared `::eku:` suffix is parsed
-    /// and then ignored. A root pin alone does not distinguish signing roles,
-    /// and the statement and UVM endorsement were observed sharing a root.
+    /// Appended to [`Self::uvm_did_x509`] as `::eku:` before the endorsement is
+    /// verified, and enforced both by TAV and by this crate. A root pin alone
+    /// does not distinguish signing roles, and the statement and UVM
+    /// endorsement were observed sharing a root.
     pub uvm_eku: String,
     /// Minimum acceptable UVM guest SVN.
     ///

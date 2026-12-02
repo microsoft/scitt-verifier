@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 # Deliberately dependency-free at this stage.
 #
@@ -27,7 +30,7 @@ authors.workspace = true
 # reimplemented because this crate must enforce the EKU predicate that the
 # attestation library parses and then discards, and `scitt-receipt` already
 # does exactly that for statement issuers.
-scitt-receipt = { path = "../../crates/scitt-receipt", default-features = false }
+scitt-receipt = { workspace = true }
 # Optional so a build that does not want the adapter does not pay for the SNP
 # and UVM verification stack. Without it this crate still compiles, and every
 # check reports CannotEvaluate — which is the honest answer for a build that

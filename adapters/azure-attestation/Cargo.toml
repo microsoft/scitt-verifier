@@ -7,9 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-scitt-receipt = { path = "../../crates/scitt-receipt", default-features = false }
+scitt-receipt = { workspace = true }
 tav-crypto = { workspace = true }
 tav-caci = { workspace = true, optional = true }
 serde = { version = "1", features = ["derive"] }

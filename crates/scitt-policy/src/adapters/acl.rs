@@ -80,12 +80,11 @@ impl LedgerTarget {
 pub struct TrustInputs {
     /// The `did:x509` the UVM endorsement's certificate chain must anchor to.
     ///
-    /// The bare DID, with no `::` policy components. Components are rejected
-    /// rather than ignored: the attestation library's own parser keeps only
-    /// the text before the first `::` and silently discards the rest, so a
-    /// policy that wrote its EKU there would read as though it constrained the
-    /// signer while constraining nothing. The EKU is a separate field below so
-    /// that it cannot be lost that way.
+    /// The bare DID, with no `::` policy components. The verifier appends
+    /// `::eku:` and the EKU below itself, so components written here would
+    /// either duplicate that field or contradict it. The EKU is a separate,
+    /// required field so that leaving it out is a visible error rather than an
+    /// unconstrained signer.
     pub uvm_issuer: String,
     /// The extended key usage the UVM endorsement's signer must carry.
     ///
@@ -107,8 +106,7 @@ impl TrustInputs {
         if self.uvm_issuer.contains("::") {
             return Err(
                 "trust.uvmIssuer must be the bare did:x509 with no '::' policy components; \
-                 put the EKU in trust.uvmEku, where it is enforced. Components written here \
-                 would be discarded, leaving the signer unconstrained."
+                 put the EKU in trust.uvmEku, which the verifier appends to this DID."
                     .into(),
             );
         }
@@ -363,8 +361,8 @@ mod tests {
         assert!(p.adapters.acl.is_some());
     }
 
-    /// An EKU written into the DID would be silently discarded downstream, so
-    /// it is refused here rather than accepted and lost.
+    /// The EKU has one place to live. One written into the DID as well would
+    /// either duplicate `uvmEku` or contradict it, so it is refused.
     #[test]
     fn an_eku_hidden_in_the_did_is_refused_rather_than_ignored() {
         let json = String::from_utf8(policy_json("")).unwrap().replace(

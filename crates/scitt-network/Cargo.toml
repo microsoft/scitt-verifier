@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 # Networking lives here and nowhere else. `scitt-receipt` and `scitt-policy`
 # stay embeddable, and the CI `boundary` job keeps them that way; this crate is
@@ -17,7 +20,7 @@ authors.workspace = true
 # Windows build otherwise does not. That choice carries
 # no FIPS claim; see docs/trust-material.md.
 [dependencies]
-scitt-receipt = { path = "../scitt-receipt", default-features = false }
+scitt-receipt = { workspace = true }
 serde_json = "1"
 ureq = { version = "3", default-features = false, features = [
     "rustls-no-provider",
