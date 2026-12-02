@@ -182,8 +182,17 @@ mod tests {
             "policyId": "example", "policyVersion": "1", "assertions": {},
             "adapters": {"azure-attestation": {
                 "target": {"host": "attestation.example"},
+                "trust": {
+                    "uvmIssuer": "did:x509:0:sha256:I__iuL25oXEVFdTP_aBLx_eT1RPHbCQ_ECBQfYZpt9s",
+                    "uvmEku": "1.3.6.1.4.1.311.76.59.1.2"
+                },
                 "binding": {
-                    "path": ["policy"], "encoding": "base64"
+                    "path": ["policy"], "encoding": "base64",
+                    "uvmFeed": "ContainerPlat-AMD-UVM",
+                    "minUvmSvn": 104,
+                    "minimumTcb": [
+                        {"generation": "genoa", "reportedTcb": "0x541700000000000a"}
+                    ]
                 }
             }}
         }))

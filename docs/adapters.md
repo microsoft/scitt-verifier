@@ -13,10 +13,11 @@ Four adapters are implemented:
 - `image-reproduction` compares a rebuild you supply with the reproduction
   record a statement commits to. Every build has it; see
   [image reproduction](#image-reproduction).
-- `azure-attestation` compares MAA certificate evidence with the execution
-  policy in an accepted statement. It is feature-gated and establishes a
-  scoped SNP/HOST_DATA comparison, not MAA service identity or enforcement;
-  see [MAA](#microsoft-azure-attestation-maa).
+- `azure-attestation` appraises MAA certificate evidence against relying-party
+  UVM, TCB, debug-disabled, subject CN, and execution-policy requirements. It
+  is feature-gated and does not yet establish signing-key (`REPORT_DATA`)
+  binding, certificate validity time, or freshness; see
+  [MAA](#microsoft-azure-attestation-maa).
 - `amd-snp-device` binds a fresh SEV-SNP report to the device a hardware BOM
   statement names. It is behind a build feature; see
   [AMD SNP device](#amd-snp-device).
@@ -42,26 +43,33 @@ contains large certificates with these extensions:
 | `1.3.6.1.4.1.311.105.1000.1` | DER UTF8String containing JSON evidence: `SnpReport`, `VcekCertChain`, `Endorsements` |
 | `1.3.6.1.4.1.311.105.1000.2` | DER UTF8String `acisevsnp` |
 
-`SnpReport` and `VcekCertChain` use base64url. `VcekCertChain` decodes to the
-AMD PEM chain. The adapter authenticates the SNP report signature and AMD
-collateral with the pinned attestation library. Every evidence-bearing
-certificate must be assessed; ordinary certificates without this evidence
-are outside the attested scope. `Endorsements`, including its UVM
-endorsement, is not interpreted or verified.
+`SnpReport`, `VcekCertChain`, and the `Uvm` entries in `Endorsements` use
+base64url. `VcekCertChain` decodes to the AMD PEM chain. For every
+evidence-bearing certificate, the adapter authenticates the SNP report
+signature and AMD collateral with the pinned attestation library, verifies
+the UVM endorsement against the configured `did:x509` root, EKU, feed,
+minimum SVN, and report launch measurement, enforces guest-policy
+debug-disabled and per-generation `minimumTcb` floors (reporting
+`cannot-evaluate` if the report's CPU generation is not named in the policy),
+and checks that the leaf certificate's Subject CN equals
+`https://<target_host>`. Ordinary certificates without this evidence are
+outside the attested scope.
 
 The SHA-256 of the exact decoded execution-policy bytes is compared with
 authenticated `HOST_DATA`. This is a digest comparison, not a comparison with
 the base64 text and not a hash of reformatted policy text. The claim lives in
 the signed statement's payload; the receipt authenticates that statement.
 
-Three checks must pass: `snp-validation`, `cce-policy-host-data`, and
-`maa-certificate-coverage`. Success means the AMD-authenticated reports in
-the supplied certificate evidence contain the expected `HOST_DATA`.
-**It does not mean the MAA endpoint runs or enforces this policy.** Neither
-the certificate's actual public key nor its JWK `kid` is bound to the report,
-and no UVM endorsement, guest enforcement, relying-party TCB/SVN threshold,
-freshness or serving-connection binding is established. Those are runtime
-limitations, not implicit requirements of this narrow comparison.
+Six checks must pass: `snp-validation`, `uvm-endorsement`, `platform-policy`,
+`cce-policy-host-data`, `maa-certificate-cn`, and `maa-certificate-coverage`.
+Success means the AMD-authenticated reports in the supplied certificate
+evidence carry a verified UVM endorsement, meet the configured platform
+policy, bind `HOST_DATA` to the expected execution policy, and appear on leaf
+certificates naming `https://<target_host>`.
+**It does not yet bind the certificate's public key or JWK `kid` to
+`REPORT_DATA`, nor does it check certificate validity time, revocation,
+freshness, or serving-connection binding.** Those remaining gaps are reported
+at runtime.
 
 The HTTP header `x-ms-maa-service-version` is preserved as unsigned metadata,
 not compared as an acceptance requirement. It does not authenticate an
@@ -81,21 +89,30 @@ executing build.
   "adapters": {
     "azure-attestation": {
       "target": { "host": "example.region.attest.azure.net" },
+      "trust": {
+        "uvmIssuer": "did:x509:0:sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "uvmEku": "1.2.3.4"
+      },
       "binding": {
         "path": ["security-policy-base64"],
         "encoding": "base64",
-        "maxDecodedBytes": 1048576
+        "maxDecodedBytes": 1048576,
+        "uvmFeed": "example-uvm-feed",
+        "minUvmSvn": 1,
+        "minimumTcb": [
+          { "generation": "genoa", "reportedTcb": "0x0101010101010101" }
+        ]
       }
     }
   }
 }
 ```
 
-All example identities are placeholders. Choose acceptable statement signer
-and receipt identities independently of the evidence being judged. The adapter
-has no configurable UVM or platform-policy requirements; such fields are
-refused rather than accepted and skipped. An omitted selector cannot drop a
-configured adapter's requirements.
+All example identities and thresholds are placeholders; replace the UVM root,
+EKU, feed, SVN, and per-generation TCB floors with independently approved
+values for your environment. Choose acceptable statement signer and receipt
+identities independently of the evidence being judged. Unknown fields are
+refused. An omitted selector cannot drop a configured adapter's requirements.
 The same schema example is available as
 [`corpus/policies/azure-attestation.json`](../corpus/policies/azure-attestation.json).
 
@@ -106,12 +123,14 @@ scitt-verifier verify --statement statement.cose --policy maa-policy.json \
   --save-trust trust-snapshot --save-evidence maa-snapshot --verbose
 ```
 
-`--maa-endpoint` is required for live MAA acquisition and takes precedence over
-`target.host`, even if the policy names a different host. The policy target is
-optional for live acquisition. Omitting the endpoint is a usage error (exit 4);
-the policy host is never a live acquisition fallback.
-The effective target is reported and saved in the bundle's `targetHost`;
-it is an acquisition choice, not authenticated SNP report identity.
+`--maa-endpoint` is required for live MAA acquisition. The policy `target` is
+optional for live acquisition, but when `target.host` is present in the policy,
+`--maa-endpoint` must match it; a mismatch fails closed rather than silently
+overriding the policy target. Omitting `--maa-endpoint` in live mode is a usage
+error (exit 4); the policy host is never a live acquisition fallback.
+The effective target is reported, saved in the bundle's `targetHost`, and
+checked against each evidence-bearing leaf certificate's Subject CN
+(`https://<target_host>`).
 
 Live acquisition makes one bounded HTTPS request to the selected target's
 `/certs`, with public Web PKI, no redirects, and no fallback endpoint.
@@ -138,35 +157,37 @@ The loader requires a regular file of at most 4 MiB and refuses paths escaping
 the evidence directory. On Unix, opening is nonblocking and the opened file's
 type is checked again, so a FIFO substituted during opening is also refused.
 Saved replay requires policy `target.host` to match the captured `targetHost`.
-If a CLI endpoint overrode the policy target during capture, set the replay
-policy target to that captured host.
 A saved bundle's target and build header are unsigned collector metadata:
 replay checks their consistency, not their origin. Neither live nor saved
-evidence establishes report freshness, revocation, fleet completeness, or
-binding to the serving TLS connection. These gaps are reported at runtime.
+evidence establishes signing-key (`REPORT_DATA`) binding, certificate validity
+time, report freshness, revocation, fleet completeness, or binding to the
+serving TLS connection. These gaps are reported at runtime.
 
 ### MAA end-to-end success test
 
-The committed MAA snapshot authenticates real SNP reports with matching
-HOST_DATA in pure-adapter tests. The existing registered JSON statement
+The committed MAA snapshot authenticates real SNP reports, UVM endorsements,
+platform policy, leaf Subject CN, and matching `HOST_DATA` in pure-adapter
+tests. The existing registered JSON statement
 fixture does not contain the matching execution policy, so the CLI tests use
-it to exercise missing-claim and HOST_DATA-mismatch outcomes, not a fabricated
+it to exercise missing-claim, `HOST_DATA`-mismatch, UVM-failure, and
+TCB-floor outcomes, not a fabricated
 success. No synthetic statement, receipt or key set substitutes for a real
 registered fixture.
 
 An opt-in CLI test exercises the complete offline success path, including
-statement signature, receipt, policy, SNP authentication and HOST_DATA
+statement signature, receipt, policy, SNP authentication, UVM endorsement,
+platform policy, leaf Subject CN, and `HOST_DATA`
 comparison. Set `SCITT_MAA_E2E_DIR` to a directory containing a genuine
 `statement.cose`, its independently selected receipt `keys.cbor`, a
-`policy.json` configuring the matching claim and saved target, and an
-`evidence/maa-evidence.json` bundle. Then run:
+`policy.json` configuring the matching claim, trust/platform thresholds, and
+saved target, and an `evidence/maa-evidence.json` bundle. Then run:
 
 ```console
 cargo test -p scitt-verifier --features adapter-azure-attestation --test maa genuine_matching_statement_and_saved_maa_evidence_exit_zero -- --ignored
 ```
 
 The test requires exit 0, `resource-transparent`, passing statement checks
-and all three passing adapter checks; missing inputs fail rather than skip.
+and all six passing adapter checks; missing inputs fail rather than skip.
 It is ignored by default because no matching registered statement is in the
 corpus. Keep customer or partner inputs outside the repository.
 

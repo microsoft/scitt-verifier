@@ -48,14 +48,15 @@ is reported as *cannot compare*, never approximated with a different hash.
 
 ### MAA service identity and build version
 
-The `azure-attestation` adapter authenticates SNP reports in certificate evidence
-and compares `HOST_DATA` with the accepted statement's exact decoded
-execution-policy digest. This scoped comparison can pass. It does not bind
-the report to the certificate's actual public key, its `kid`, or the serving
-endpoint, and it does not establish guest policy enforcement. UVM endorsements,
-relying-party platform-policy thresholds, freshness, revocation, complete
-fleet coverage, and serving-connection binding are not checked; each gap is
-reported at runtime.
+The `azure-attestation` adapter authenticates SNP reports in certificate
+evidence, verifies UVM endorsements and relying-party platform policy
+(per-generation minimum TCB and debug-disabled), checks leaf certificate
+Subject CN against `https://<target_host>`, and compares `HOST_DATA` with
+the accepted statement's exact decoded execution-policy digest. It does not
+yet bind the report to the certificate's actual public key or its JWK `kid`
+(`REPORT_DATA`), nor does it check certificate validity time, revocation,
+freshness, complete fleet coverage, or serving-connection binding; each
+remaining gap is reported at runtime.
 
 `x-ms-maa-service-version` is an unsigned HTTP header. Comparing it with the
 build number authenticated by a statement's receipt would check consistency,
