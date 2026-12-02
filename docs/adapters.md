@@ -245,7 +245,7 @@ adapter configuration is not a replacement for accepting the statement.
 |---|---|
 | `target.host` | Ledger being appraised, not necessarily the service that issued the receipt |
 | `trust.uvmIssuer` | Bare `did:x509` root reference for the UVM endorsement, without `::` policy components |
-| `trust.uvmEku` | Required dotted-OID EKU for the UVM endorsement signer; separate so it cannot be silently dropped from a DID |
+| `trust.uvmEku` | Required dotted-OID EKU for the UVM endorsement signer; the verifier appends it to `uvmIssuer` as `::eku:<oid>` |
 
 The target comes from the reviewed policy, not an adapter-target flag.
 `assertions.issuer` and `--ledger` govern **receipt-key acquisition**, not this

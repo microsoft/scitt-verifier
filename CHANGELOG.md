@@ -13,6 +13,10 @@ now ready for crates.io; publishing waits on TAV reaching crates.io. (Part of
   still fails as `malformed`. TAV 2.x rejects duplicate extensions when asked
   for criticality, which would otherwise have surfaced as `cannot-evaluate`,
   so the strict EKU parse now runs first.
+- The Azure Confidential Ledger adapter hands TAV the UVM DID with its EKU
+  (`<uvmIssuer>::eku:<uvmEku>`). TAV 2.x requires that form and matches it
+  against the endorsement's issuer exactly; the bare DID rejected every
+  genuine UVM endorsement. The policy fields are unchanged.
 
 ### Discover the ledger's build statement
 
